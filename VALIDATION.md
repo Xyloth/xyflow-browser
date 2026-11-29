@@ -1,4 +1,18 @@
-# XyFlow Browser 0.3.0 follow-up review — November 27, 2026
+# XyFlow Browser 0.3.1 adoption review — November 27, 2026
+
+**Installed, connected and verified.** Running fingerprint: `2d0b7ef2a3afb7744569eb04ff7bb5fae6689234ecc814d04b278353f2d69f4b`. `CURRENT-RELEASE.json` and the installed evidence match; live status reports `product.release.latest_verified: true`. The central [updates and capabilities page](UPDATES.md) is linked from global Codex instructions, the repository instructions, README, tool catalog, new MCP instructions and runtime status for old adapters.
+
+- Standard discovery: **453 passed; 13 existing opt-in browser tests skipped** (466 discovered), including **19 new adoption tests**. `evidence/adoption-full-20261127.log`. Page-input code is unchanged from the fully tested 0.3.0 release below; its real editor/input acceptance was not relabeled as rerun for this metadata-only release.
+- The new tests cover version/source drift, missing/malformed/oversized records, unverified installation receipts, safe nonexecuting version parsing, legacy status wire shape in a real isolated Windows broker, and adapter/broker identity separation. Status performs bounded local reads and never starts a browser connection.
+- An actual pre-upgrade adapter retained its actor, received the new running version/capabilities/notes without restart, and subsequently reported the verified current release. A fresh adapter independently passed **10 read-only live-broker/catalog checks**, including all 20 tools, the UID schema and latest-release verification. `evidence/adoption-fresh-adapter-20261127-111339.json`.
+- Fresh installed Codex discovery found all 20 tools and UID schema without a model turn: `evidence/codex-discovery-20261127-111107.json`. This checks a new app-server; it does not establish that active chat catalogs were refreshed.
+- All **17** original tab URL entries and all columns of **2,064** prior action receipts were preserved. No inputs or new test tabs were sent to browser pages during this adoption check. One controller-only reload was performed; Chrome, Codex and Windows were not restarted. The one pre-existing unresolved action remains unchanged.
+
+See `evidence/RELEASE-0.3.1-20261127.json` and `evidence/installed-adoption-20261127.json`. Run `python tests/integration_adoption_status.py --enrolled --require-latest` for the read-only installed version/catalog check. Missing or malformed release pointers/evidence never report latest. Existing tool catalogs may need a supported refresh or fresh conversation to expose new tool names/arguments; no claim of retroactive catalog replacement is made.
+
+---
+
+# Historical XyFlow Browser 0.3.0 follow-up review — November 27, 2026
 
 **Release status: installed, connected and verified at 11:04 a.m. Eastern.** The running broker's source fingerprint matches the frozen release. It is unpaused, with zero active leases and its one pre-existing unresolved action unchanged. Activation reloaded only the existing controller task; Chrome, Codex and Windows were not restarted. The November 26 release remains preserved below and in its original source ZIP.
 

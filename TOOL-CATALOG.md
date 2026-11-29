@@ -4,6 +4,8 @@ Product name: **XyFlow Browser**. Author: **James Dye**. Stable MCP server ID: `
 
 These are the custom controller's tools. Chrome and the pinned Chrome DevTools MCP backend remain upstream dependencies.
 
+Start with [UPDATES.md](UPDATES.md) and [CURRENT-RELEASE.json](CURRENT-RELEASE.json). `browser_status` exposes running/on-disk versions, capabilities, guide paths and `product.release.latest_verified`. New adapters separately identify `adapter.version` and their schema revision. An older conversation's cached catalog is not evidence that the current broker lacks a feature; refresh the catalog through a supported route or use a fresh client for missing tools/arguments.
+
 | Tool | Purpose |
 | --- | --- |
 | `browser_status` | Check connection, active leases, unresolved actions and running source identity. Does not start a new Chrome connection. |

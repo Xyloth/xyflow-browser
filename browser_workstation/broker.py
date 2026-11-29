@@ -7,10 +7,11 @@ import threading
 import os
 from pathlib import Path
 
+from . import __version__
 from .backend import GoogleBackend
 from .core import Controller
 from .ipc import PipeServer
-from .build_info import source_identity, build_status
+from .build_info import source_identity, build_status, release_status
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -51,6 +52,7 @@ def main():
             result['model_calls'] = 0
             result['broker_pid'] = os.getpid()
             result['build'] = build_status(ROOT, startup_identity)
+            result['product'] = release_status(ROOT, startup_identity, __version__, result['build'])
             result['client_id'] = client_id
             if hasattr(backend,'connection_status'):
                 result['browser_connection'] = backend.connection_status()

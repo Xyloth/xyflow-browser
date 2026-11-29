@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+from pathlib import Path
 from typing import Annotated, Literal
 
 from mcp.server.fastmcp import FastMCP
@@ -14,6 +15,9 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validat
 
 from .ipc import PipeClient
 from .backend import SUPPORTED_KEYS, validate_key
+from . import __version__
+
+NOTES_PATH = str(Path(__file__).resolve().parents[1] / "UPDATES.md")
 
 PageId = Annotated[int, Field(ge=0, strict=True)]
 ShortId = Annotated[str, Field(min_length=1, max_length=128)]
@@ -59,7 +63,11 @@ def create_server(client=None) -> FastMCP:
     connection = client or PipeClient()
     server = FastMCP(
         "XyFlow Browser",
-        instructions=("Local browser tools for authorized workflows. Use status, list_pages and observe before acting. "
+        instructions=(f"XyFlow Browser adapter {__version__}. Canonical capability notes and updates: {NOTES_PATH}. "
+                      "Use browser_status at the start of each task to check the shared running version, latest verified release, "
+                      "capabilities and guide paths. An older conversation's cached catalog is not proof a capability is absent. "
+                      "Refresh tools through a supported route when available; do not restart Chrome, Codex or the shared controller to refresh a chat. "
+                      "Local browser tools for authorized workflows. Use status, list_pages and observe before acting. "
                       "Mutations need a live page lease, epoch, observation token and unique request_id. "
                       "Never blindly repeat an unknown mutation; observe and reconcile it. "
                       "Use existing signed-in sessions. Do not invoke saved-password autofill, reveal/copy stored passwords, "
@@ -74,8 +82,11 @@ def create_server(client=None) -> FastMCP:
 
     @server.tool(annotations=read)
     def browser_status() -> dict:
-        """Read connection, mode and recovery status; does not connect a signed-in profile."""
-        return connection.call("status", {})
+        """Read running/latest release, capability notes, connection and recovery status without connecting Chrome."""
+        return {**connection.call("status", {}),
+                "adapter": {"version": __version__, "catalog_revision": "0.3",
+                            "tool_count": 20, "notes_path": NOTES_PATH,
+                            "existing_chat_catalog_refreshed": "not_proven_by_status"}}
 
     @server.tool(annotations=read)
     def browser_list_pages() -> dict:
