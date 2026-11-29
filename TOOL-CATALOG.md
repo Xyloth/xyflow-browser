@@ -1,11 +1,11 @@
-# XyFlow Browser — 25-tool 0.4.0 catalog
+# XyFlow Browser — 25-tool 0.4.1 catalog
 
-Product name: **XyFlow Browser**. Author: **James Dye**. Stable MCP server ID: `xyflow-browser`; tool namespace: `mcp__xyflow_browser`.
+Product name: **XyFlow Browser**. Author: **James Dye**. The public installer registers `xyflow-browser-public` by default to avoid replacing an existing private `xyflow-browser` registration. Tool namespace prefixes depend on the host/client registration; the tool names below remain stable.
 
 These are the custom controller's tools. Chrome and the pinned Chrome DevTools MCP backend remain upstream dependencies.
 
 
-Start with [UPDATES.md](UPDATES.md) and [CURRENT-RELEASE.json](CURRENT-RELEASE.json). `browser_status` exposes running/on-disk versions, capabilities, guide paths and `product.release.latest_verified`. New adapters separately identify `adapter.version` and their schema revision. An older conversation's cached catalog is not evidence that the current broker lacks a feature; refresh the catalog through a supported route or use a fresh client for missing tools/arguments.
+Start with [UPDATES.md](UPDATES.md) and [CURRENT-RELEASE.json](CURRENT-RELEASE.json). `browser_status` exposes running/on-disk versions, capabilities, guide paths and `product.release.latest_verified`. For public records, `validation_scope="source_release"` means matching source/version evidence, not a verified current Chrome connection. Inspect live connection state separately. New adapters identify `adapter.version` and schema revision. An older conversation's cached catalog is not evidence that the broker lacks a feature; use supported catalog refresh or a fresh client for missing arguments.
 
 | Tool | Purpose |
 | --- | --- |
@@ -22,7 +22,7 @@ Start with [UPDATES.md](UPDATES.md) and [CURRENT-RELEASE.json](CURRENT-RELEASE.j
 | `browser_click` | Click one exact role/name element; use an optional observation-bound `uid` to distinguish duplicate labels. Declare an intended tab closure with `expect: {"tab_closed": true}`. |
 | `browser_press_key` | Send one supported key/chord to the current page focus with the same lease, identity fences and receipt as other mutations. |
 | `browser_drag` | Drag exact accessible `source` onto exact `target`, optionally disambiguated by their observed UIDs and resolved in the same fresh document. |
-| `browser_fill` | Fill an authorized web field; typed values are not written to the broker journal. Saved-password workflows are currently paused by James. |
+| `browser_fill` | Fill an authorized ordinary web field; typed values are not written to the broker journal. This is not password-vault access. |
 | `browser_upload` | Select an explicitly authorized local file from an enrolled file root. No live file roots are currently enrolled. |
 | `browser_screenshot` | Capture a browser page, not the Windows desktop. |
 | `browser_acquire` | Obtain an exclusive lease for 1–120 seconds (default 60); return remaining expiry. |
@@ -35,7 +35,7 @@ Start with [UPDATES.md](UPDATES.md) and [CURRENT-RELEASE.json](CURRENT-RELEASE.j
 | `browser_resume` | Resume controller mutations after an authorized pause. |
 | `browser_reconnect` | Explicitly replace browser transport after shared-work checks. Optional `retire_stalled_read: true` additionally requires current epoch, owned incident and verified pure-read helper-exit proof. Can trigger normal Chrome Allow; never routine per-task initialization. |
 
-Global operating instructions: `C:\Users\example-user\.codex\AGENTS.md`, section **XyFlow Browser default**. The project copy is `DEFAULT-BROWSER-NOTE.md`.
+Optional client operating instructions are supplied as a template in `DEFAULT-BROWSER-NOTE.md`. The public package does not silently change global client instructions.
 
 ## Published argument constraints
 
@@ -88,7 +88,7 @@ Report observed limitations and successful workarounds as part of each task; con
 
 Feedback writes alter only the local backlog. They do not call a model, contact external services, create a recovery allowance, take ownership of action receipts, or apply proposed repairs. If optional reporting fails, record that once and continue authorized work. This does not relax action-journal durability.
 
-After verified installation, an older conversation missing the feedback MCP tools can use the local CLI without refreshing or restarting any app. Run with explicit working directory `C:\XyFlow Browser` and the canonical interpreter `C:\XyFlow Browser\.venv\Scripts\python.exe`:
+After setup, an older conversation missing the feedback MCP tools can use the local CLI without refreshing or restarting any app. Run from the intended installation directory using its `.venv\Scripts\python.exe`:
 
 ```text
 python.exe -m browser_workstation.feedback report|list|update --actor <opaque-id>

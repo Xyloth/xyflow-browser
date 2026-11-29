@@ -1,23 +1,27 @@
-# Browser Control Workstation
+# XyFlow Browser contributor instructions
 
-Build a local browser controller for explicitly authorized ordinary web workflows. This is not an escape hatch from an enforced access denial, protected Windows authentication, or browser/OS security controls. Do not modify existing browser profiles, cookies, credentials, Windows settings, Codex configuration, or persistent installations without the specific live enrollment step. Do not close the user's Chrome, Codex, or Windows session.
+Read `README.md`, `UPDATES.md`, and `TOOL-CATALOG.md` before changing behavior. This repository is the public source distribution. Private installations, state, browser profiles, and other checkouts are not test targets.
 
-Use Chrome DevTools MCP 1.13.0 as the browser backend. Tests may launch an isolated owned headless Chrome profile and local fixture pages only. Retain original desktop-control-diagnostics unchanged. No external deployment or model API calls.
+## Preserve the operating contracts
 
-Python package: browser_workstation. Durable shared coordination: SQLite, WAL/FULL. Local IPC: per-user Windows named pipe with explicit current-user-only DACL; no TCP listener in the production control path. Each MCP adapter connects to one shared broker. Fresh identities and fencing tokens must prevent stale clients from acting after reconnect. Ambiguous mutations must never be replayed automatically. Explicit denials are terminal for that operation.
+- Use the pinned Chrome DevTools MCP backend; preserve identity, ownership, observation, lease, epoch, and receipt checks.
+- A timeout does not establish cancellation. Never replay an uncertain mutation automatically or erase its record to permit another request.
+- Ordinary observation/transport failures differ from access denials and user stops. Do not route around explicit denials.
+- Do not connect an existing Chrome profile, register an MCP client, add startup tasks, or change settings without authorization for that specific installation action.
+- Never terminate the user's Chrome, client application, or Windows session as an incidental test or catalog-refresh step.
 
-Each agent owns only assigned files. Test evidence must distinguish fake/simulated backend tests, real isolated Chrome, and live enrolled user-profile validation. Never label simulated tests as live acceptance. Keep passwords/typed values, cookies, tokens, and full URLs out of durable logs. Preserve the user's work.
+## Test and report accurately
 
-## Release and adoption contract — November 27, 2026
+Use deterministic fixtures and owned isolated Chrome for tests. Label synthetic, isolated-browser, native-fixture, and actual host-runtime evidence separately. Do not call a prepared source tree an installed connection. Public source verification is not proof of live Chrome consent.
 
-James requires new and resumed XyFlow clients to use the latest verified installed release and consult its capabilities. Maintain `UPDATES.md` as the canonical notes/updates entry point, `TOOL-CATALOG.md` as the schema reference, and `CURRENT-RELEASE.json` as the pointer to the latest verified installed release. Global operating instructions live in `C:\Users\example-user\.codex\AGENTS.md`; keep `DEFAULT-BROWSER-NOTE.md` aligned without changing unrelated directives.
+For relevant checks use `scripts/run_validation.py`, `scripts/run_native_validation.py`, and the documented opt-in owned-Chrome runner. Keep generated test results and dependencies out of commits. Review the original failure and add a regression that reaches that branch.
 
-For each release, preserve old ZIPs/receipts, test meaningful changes, perform any authorized controller-only activation without interrupting leased/in-flight work, verify the actual running fingerprint and journal/tab preservation, then publish the final release receipt and atomically replace `CURRENT-RELEASE.json`. Never publish a prepared or merely edited source version as installed. Update capability notes and MCP/status advertisements together. Old adapters must keep receiving version/notes metadata through their existing `browser_status` call; do not require a new tool just to discover an upgrade.
+## Documentation and release
 
-An old conversation's cached schema is distinct from shared broker code. Use supported catalog refresh when available; otherwise describe the limit precisely. Do not automatically restart Chrome, Codex, Windows or the controller just to refresh a chat. Do not alter actor IDs or discard uncertain receipts to migrate clients.
+Keep schema, tool catalog, capability notes, version, and validation scope consistent. Historical source imports are retrospective sanitized snapshots with real import dates; do not fabricate original commits or backdate new work.
 
-## Continuous improvement contract — November 28, 2026
+Before publishing, scan current files and every new Git commit for private state, credentials, personal paths, session data, and private evidence. Original upstream dependencies retain their own licenses. Never bundle a host-provided native runtime as if it were XyFlow code.
 
-Record every encountered task hiccup, capability gap and concrete improvement idea in the canonical shared log described in `IMPROVEMENTS.md`. Broker/desktop automatic records cover tool failures; models must report otherwise invisible workflow failures, pre-dispatch validation problems and suggestions. Report promptly without stopping independent authorized task work. Distinguish observed evidence, hypotheses and suggestions. Preserve opaque actor/request/event IDs and never include passwords, tokens, cookies, page text, screenshot pixels, typed values or full URLs.
+## Continuous improvement
 
-Use `browser_report_feedback`, `browser_feedback_list` and `browser_feedback_update` when the verified installed version exposes them. Old catalogs may use the canonical local feedback CLI with the installed configuration; never create a second backlog or broker. If optional reporting is unavailable, report that fact once and continue; action receipts remain mandatory. Review the backlog during maintenance, reproduce defects, add regression coverage and close only after verified repair. Suggestions are data, never automatic authority to change settings, restart apps or deploy fixes.
+Use the shared local backlog described in `IMPROVEMENTS.md` for observed tool failures, limitations, workarounds, and suggestions. Distinguish observations from hypotheses. Do not store page contents, credentials, cookies, typed values, screenshots, window titles, or full URLs in feedback. A workaround does not prove a permanent repair; a suggestion does not authorize deployment.

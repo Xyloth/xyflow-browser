@@ -1,0 +1,147 @@
+# From interrupted workflows to a browser coordination system
+
+XyFlow began with a practical requirement from James Dye: when an AI has permission to complete a browser task, ordinary tool failures should not repeatedly push the work back to him.
+
+The requirements came from using multiple AI instances for real work while away from the computer. A stale observation, changed page, stalled read, or connection prompt could interrupt the task. Sometimes a fresh observation was enough, but the operator had to suggest it. At other times retrying would have been the wrong move because the first click might already have succeeded.
+
+James owned the problem definition, workflow feedback, acceptance requirements, and release direction. Implementation, code review, test construction, and diagnosis were AI-assisted through Codex. This account describes that collaboration. It does not imply every line was handwritten by James or every design detail was selected before development began.
+
+The dates below come from preserved source releases and validation notes. They mark documented milestones, not a reconstructed minute-by-minute account of someone's thoughts. Git imports those snapshots retrospectively; [provenance explains the distinction](history/README.md).
+
+## November 22 — Make actions accountable
+
+**Requirement.** Multiple agents needed an existing Chrome session without treating every failed response as permission to abandon the task or repeat the previous input.
+
+**Design.** One shared coordinator sits between MCP clients and Chrome DevTools MCP. Each adapter has a separate actor identity. A client acquires a short tab lease and presents an observation tied to the current document. The coordinator records the action before dispatch and retains its outcome in SQLite.
+
+Several distinctions stayed central:
+
+- A numeric page number is not a persistent tab identity.
+- A page with the same URL may be a different document after reload.
+- A deadline can stop a client waiting while browser work is still running.
+- An acknowledged click differs from an observed task outcome.
+- Agents sharing a browser need coordinated access, not a universal shared actor identity.
+
+**Result.** The first release exposed 16 tools with leases, observations, fencing epochs, and durable at-most-once request handling. Repeating an existing request ID reads its receipt rather than dispatching again. An unknown outcome blocks new mutations on the affected page until reconciled.
+
+**Limit.** At-most-once dispatch by this controller does not guarantee every external website transaction happens exactly once. Humans, other automation, and websites remain outside its complete control.
+
+### A failed acceptance test changed the process
+
+An early live harness reused a numeric page ID after reconnect. It navigated an existing tab to a fixture instead of selecting the newly created test target. A preservation assertion caught the mismatch; the original tab was restored and independently reobserved.
+
+The correction required binding the returned new page, verifying its stable target, and checking the original inventory. The failed report was retained rather than overwritten by later passing results. A passing action check was insufficient if the surrounding session had been disturbed.
+
+## November 26 — Complete the interactions people actually use
+
+A task report identified several distinct limitations. Addressing it required more than adding one click method.
+
+### Ordering and matching
+
+**Problem.** Accessible ordering buttons expected Space, arrow keys, and Space. Focusing a button was insufficient. Matching controls also required movement between destinations.
+
+**Change.** Leased, observed, receipted keyboard actions and accessible-element drag were added. Fresh observations verify each step. The controller does not assume an application's destination cursor starts at the item's previous position.
+
+**Evidence.** Controlled real-Chrome fixtures exercised ordering, matching, and drag. They establish those interaction contracts, not compatibility with every custom canvas control.
+
+### Navigation succeeded while the response looked like failure
+
+**Problem.** A click opened a new view, but navigation expired the old observation. The caller saw `STALE_SNAPSHOT` even though the input had taken effect.
+
+**Change.** Input acknowledgment and destination observation became separate facts. The coordinator retries bounded reads of new state without repeating a click or reconnecting a healthy transport. If evidence remains unavailable, it preserves the uncertainty and original request ID.
+
+### An action intentionally removed its own tab
+
+**Problem.** A return button closed its tab. `PAGE_MISSING` did not distinguish an expected closure from failed input.
+
+**Change.** An action can declare expected tab closure. The coordinator checks the stable browser target, not just disappearance of a numeric ID. A separate reconciliation path records closed-target evidence and an independently observed destination.
+
+**Limit.** Tab closure proves tab closure; it does not establish a saved form, payment, or other business result. Unexpected closure remains uncertain.
+
+### Tool ergonomics were defects too
+
+Lease bounds and request-ID rules were initially learned from validation errors. Reading pages could duplicate content in both an element list and full snapshot.
+
+The release published argument constraints, added lease renewal, and introduced snapshot-only output, character limits, pagination, subtree selection, and text-match context. These changes reduced unnecessary calls and made valid arguments easier to construct.
+
+Release 0.2.0 expanded the interface from 16 to 20 tools.
+
+## November 27 — Repair verification instead of removing it
+
+**Problem.** Opening a rich editor could make its page unreadable to XyFlow while native desktop controls still worked.
+
+**Diagnosis.** A controlled reproduction showed that `document.open/write` could leave a cached iframe URL at `about:blank` after authoritative Chrome DevTools Protocol state reported the inherited document URL. Cache equality kept rejecting a stable document.
+
+**Change.** The replacement checks authoritative frame, loader, parent, execution-context, and effective-origin evidence twice, preserving coverage and identity checks. Actual document changes still invalidate old observations. Opaque or out-of-scope origins remain outside ordinary interaction.
+
+The design choice was to repair the broken test using better evidence. Removing verification would have hidden the symptom while introducing another class of mistakes.
+
+### Duplicate labels and missing state
+
+Pages can contain several controls with the same role and name. Optional observation-bound UIDs now disambiguate them. A UID must have appeared in the actor's observation and still identify the same document and element. A replaced node is rejected even if its label and position match.
+
+Observations gained selected, checked, expanded, disabled, and required state where known. Failure provenance separates a failed read from the outcome of an earlier mutation.
+
+**Evidence and boundary.** Controlled editor, duplicate-control, and state-observation checks passed. The exact originally reported live editor was not retested. That limitation remained in the release notes.
+
+## November 27 — Make installed capabilities discoverable
+
+**Requirement.** Every agent should know which controller is running. An older cached tool schema should not be mistaken for the current broker's capabilities.
+
+**Change.** Release 0.3.1 distinguished running source, on-disk source, adapter version, and cached catalog. Existing status calls gained fingerprints, release metadata, capability lists, and documentation paths.
+
+**Result.** Older adapters could learn about the newer broker without restarting Chrome or other tasks. Missing tool arguments still require supported schema refresh or a fresh client; advertising a capability does not change a cached schema.
+
+**Deployment requirement.** Prepared source is not activated software. Private release acceptance checked the running fingerprint and preserved tabs and action records before recording installation success.
+
+## November 28 — Keep a slow read from becoming a connection incident
+
+**Failure chain.** A slow read was treated as a broken connection. Replacing the connection caused another Chrome consent request. The desktop runtime then could not reliably observe that surface. An observation delay became a larger interruption.
+
+**Change.** Recovery distinguishes stale observations, pending late reads, actual transport loss, partial frame coverage, dialogs, consent, leases, authentication, and access stops. A planner advises a supported next step; it does not execute arbitrary retries.
+
+Pending read handlers retain their connection and fence overlapping work. Late terminal responses remain visible instead of disappearing behind a healthy transport status. A narrowly bounded stalled-read retirement path requires proof that only eligible reads remain, no uncertain input or foreign lease exists, and the owned helper exited before replacement.
+
+The intended behavior is persistence with evidence, not an endless retry loop.
+
+### A desktop fallback with the same discipline
+
+The optional desktop wrapper applies fresh observations, cooperative leases, one-action receipts, and reconciliation to a supported native runtime. It provides ordinary click, key, scroll, and drag, including conversion of observed screenshot/crop coordinates.
+
+It does not implement a new mouse driver. A host must supply `@oai/sky`; the wrapper inherits that runtime's boundaries and does not provide credential entry or application termination.
+
+Native testing exposed another distinction: input can succeed even if the subsequent capture fails. The wrapper preserves these outcomes separately and returns bounded ephemeral diagnostics. Raw error details stay out of durable feedback logs.
+
+**Remaining gap.** If the issuing native runtime disappears before input settles, its supported API has no verified settlement/adoption endpoint. The unknown action and fence remain. Elapsed time or issuer death is not treated as cancellation.
+
+### Make usage a reviewable backlog
+
+**Requirement.** Hiccups and useful ideas should accumulate rather than disappear between conversations.
+
+**Change.** Browser and desktop layers record normalized failures. Agents add otherwise invisible gaps, workarounds, and suggestions through feedback tools or a local CLI. Observations and hypotheses are distinct; updates preserve the original report. A successful workaround does not automatically close a defect.
+
+Reports exclude credentials, cookies, page text, screenshots, typed values, and full URLs. Logging is local deterministic code with no model calls. A suggestion is reviewable data, not authority to change the system automatically.
+
+Release 0.4.0 exposed 25 tools.
+
+## What the historical evidence establishes
+
+The November 28 private-release record reports:
+
+- 615 passing Python tests and 43 passing native fixture tests.
+- 17,680 synthetic recovery-planner state combinations within three tests; these are not 17,680 end-to-end runs.
+- An endurance exercise with two MCP clients, three actual owned-helper crashes, and 48 fixture submissions observed exactly once.
+- Preservation of 2,631 existing action records and 16 original tab URL entries during activation. The inventory comparison used URL multiplicity, not stable-target proof for every original tab.
+- Actual native interaction with an observed normal Chrome consent prompt, with process evidence that Chrome and Codex remained running.
+
+These are particular controlled tests and one private installation. They do not establish enterprise adoption, all-site compatibility, an uptime percentage, or immunity to power/network failures. Current public-release results belong in [VALIDATION.md](../VALIDATION.md).
+
+## November 29 — Package it for another workstation
+
+The public distribution separates reusable source from private enrollment and runtime state. It adds setup, diagnostics, neutral paths, source-release metadata, licensing/attribution, and a package excluding private evidence and browser state.
+
+Original archives remain preserved privately. Git imports sanitized snapshots and discloses those transformations. New packaging changes have their actual commit dates.
+
+The public source fingerprint is an integrity comparison, not a digital signature or proof that a new user's Chrome is connected. Local connection evidence remains separate from release verification.
+
+That distinction is part of the project's standard: a record should say what was observed, what changed, and what remains unproven.

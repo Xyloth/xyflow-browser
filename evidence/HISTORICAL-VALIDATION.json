@@ -1,0 +1,14 @@
+{
+  "kind": "sanitized_summary_of_private_release_records",
+  "version": "0.4.0",
+  "original_release_date": "2026-11-28",
+  "original_source_fingerprint": "45da47bb41539eacbe07c7a8d3771148907d3791c4c769bf23e4cc637cacd19a",
+  "python_tests": {"passed": 615, "skipped": 0},
+  "native_fixture_tests": {"passed": 43},
+  "recovery_planner_combinations": 17680,
+  "recovery_planner_count_note": "Combinations exercised within three tests, not 17680 independent end-to-end tests.",
+  "owned_chrome_endurance": {"assertions": 603, "cycles": 24, "clients": 2, "owned_helper_crashes": 3, "fixture_submissions_observed_once": 48},
+  "scope": "Controlled fixtures and one private installation; not evidence of enterprise deployment or universal reliability.",
+  "privacy": "Raw browser inventories, screenshots, action ledgers and local evidence remain private.",
+  "public_release_note": "Historical counts do not replace rerunning tests on the public release. Consult VALIDATION.md and current public evidence."
+}

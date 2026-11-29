@@ -1,0 +1,46 @@
+{
+  "kind": "real_isolated_chrome_demo",
+  "checked_at_utc": "2026-11-29T13:17:33.317714+00:00",
+  "model_api_calls": 0,
+  "user_profile_used": false,
+  "fixture_submission_count": 1,
+  "checks": [
+    {
+      "name": "isolated_page_opened",
+      "passed": true
+    },
+    {
+      "name": "first_agent_holds_lease",
+      "passed": true
+    },
+    {
+      "name": "second_agent_cannot_override_lease",
+      "passed": true
+    },
+    {
+      "name": "fresh_target_observed",
+      "passed": true
+    },
+    {
+      "name": "submission_postcondition_verified",
+      "passed": true
+    },
+    {
+      "name": "repeat_returns_receipt_without_dispatch",
+      "passed": true
+    },
+    {
+      "name": "local_server_received_only_one_submission",
+      "passed": true
+    },
+    {
+      "name": "result_visible_on_page",
+      "passed": true
+    },
+    {
+      "name": "synthetic_screenshot_captured",
+      "passed": true
+    }
+  ],
+  "passed": true
+}

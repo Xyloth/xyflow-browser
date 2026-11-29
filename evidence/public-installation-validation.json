@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "dependencies_ready": true,
+  "checks": [
+    {
+      "check": "windows",
+      "passed": true,
+      "detail": "Windows named-pipe transport"
+    },
+    {
+      "check": "python",
+      "passed": true,
+      "detail": "3.12.7"
+    },
+    {
+      "check": "mcp",
+      "passed": true,
+      "detail": "1.28.1"
+    },
+    {
+      "check": "pywin32",
+      "passed": true,
+      "detail": "312"
+    },
+    {
+      "check": "node",
+      "passed": true,
+      "detail": "v24.15.0"
+    },
+    {
+      "check": "chrome_devtools_mcp",
+      "passed": true,
+      "detail": "1.13.0"
+    },
+    {
+      "check": "adapter_source",
+      "passed": true,
+      "detail": "run_mcp.py"
+    },
+    {
+      "check": "broker_source",
+      "passed": true,
+      "detail": "run_broker.py"
+    }
+  ],
+  "chrome_found_in_standard_location": true,
+  "enrollment_file_present": false,
+  "connection_tested": false,
+  "browser_started": false,
+  "settings_changed": false,
+  "model_calls": 0,
+  "next_step": "Review docs/INSTALL.md for separate enrollment, Chrome consent and client registration."
+}

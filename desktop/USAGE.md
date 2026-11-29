@@ -1,12 +1,12 @@
 # Supported desktop recovery
 
-`recovery.mjs` wraps the existing `@oai/sky` public API. It does not implement a second mouse/keyboard driver, operate a helper protocol, grant permissions, restart applications, or replace the runtime's checks. This component is for recovering ordinary desktop interactions after an observed failure. XyFlow Browser remains the first route for ordinary web work.
+`recovery.mjs` wraps the existing supported `@oai/sky` API supplied by its host. This runtime is optional, host-dependent, and not bundled or installed by XyFlow. The browser core works without it. The wrapper does not implement a second mouse/keyboard driver, operate a helper protocol, grant permissions, restart applications, or replace the runtime's checks. This component is for recovering ordinary desktop interactions after an observed failure.
 
 ## Entry points
 
 `createDesktopRecovery({ sky, stateDir, actor?, observationTtlMs?, actionTimeoutMs?, incidentSink? })`
 
-Use the canonical shared directory `C:\XyFlow Browser\state\desktop-recovery` after installation. An installed module and its working-copy tests must never share state. The module requires an explicitly supplied initialized `sky`; it does not discover other control mechanisms.
+Use one shared `state/desktop-recovery` directory under the intended installation for all cooperating wrapper clients. An installed module and working-copy tests must never share state. The module requires an explicitly supplied initialized `sky`; it does not discover other control mechanisms.
 
 | Method | Contract |
 |---|---|
@@ -28,7 +28,7 @@ Actions are `click`, `press_key`, `scroll`, and `drag`. `action.purpose` must be
 
 ## Native node_repl use: separate observe, act, and verify
 
-Read the installed Computer Use skill and its current guidance/API/confirmations first. Initialize the supported package in one call:
+These examples apply only inside a host that exposes the supported runtime. Read that host's current Computer Use instructions and API/confirmation requirements first. Initialize its package in one call:
 
 ```js
 if (!globalThis.sky) {
@@ -37,13 +37,15 @@ if (!globalThis.sky) {
 }
 ```
 
-After the release pointer confirms this module is installed, initialize the wrapper. A staging copy is not an installed release.
+After verifying the intended source and host runtime, initialize the wrapper. Replace the example directory below with the actual installation. A source-release pointer does not prove native-runtime access or an active browser connection.
 
 ```js
-globalThis.desktopRecoveryModule = await import('file:///C:/XyFlow Browser/desktop/recovery.mjs');
+globalThis.xyflowInstallRoot = 'C:/Tools/xyflow-browser';
+globalThis.xyflowUrl = await import('node:url');
+globalThis.desktopRecoveryModule = await import(xyflowUrl.pathToFileURL(xyflowInstallRoot + '/desktop/recovery.mjs').href);
 globalThis.desktopRecovery = desktopRecoveryModule.createDesktopRecovery({
   sky,
-  stateDir: 'C:\\XyFlow Browser\\state\\desktop-recovery'
+  stateDir: xyflowInstallRoot + '/state/desktop-recovery'
 });
 globalThis.desktopWindows = await desktopRecovery.inventory();
 nodeRepl.write(JSON.stringify(desktopWindows));
@@ -121,7 +123,7 @@ The helper computes crop origin + crop point − window origin, binds the full s
 
 The shared XyFlow feedback tools can aggregate this canonical JSONL. Record limitations that cannot be inferred by the wrapper (for example, Canvas content not exposed) through `browser_report_feedback`, distinguishing observed facts from proposed improvements. Logging should not become a new user checkpoint.
 
-After verified installation, a conversation whose catalog lacks those tools can use the canonical `.venv\Scripts\python.exe -m browser_workstation.feedback report|list|update --actor <opaque-id>`, with explicit working directory `C:\XyFlow Browser` and sanitized JSON stdin (16 KiB maximum). It resolves configured state automatically and provides no browser control, model calls, or settings changes. Use the same opaque IDs on retries; consult `IMPROVEMENTS.md`. Do not use a working-copy module against live state.
+After setup, a conversation whose catalog lacks those tools can use `.venv\Scripts\python.exe -m browser_workstation.feedback report|list|update --actor <opaque-id>` from the intended installation directory, with sanitized JSON stdin (16 KiB maximum). It resolves configured state automatically and provides no browser control, model calls, or settings changes. Use the same opaque IDs on retries; consult `IMPROVEMENTS.md`. Do not use a working-copy module against live state.
 
 ## Validation scope
 

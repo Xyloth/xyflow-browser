@@ -1,0 +1,49 @@
+# Changelog
+
+Dates describe documented releases. Versions 0.1.0–0.4.0 were imported from preserved archives as retrospective sanitized snapshots; they are not original Git development commits. See [provenance](docs/history/README.md).
+
+## 0.4.1 — Public distribution, November 29, 2026
+
+- Generalize workstation-specific installation paths and plugin configuration.
+- Add dependency setup, installation diagnostics, documented enrollment, and explicit optional client/startup registration.
+- Separate source-release verification from historical installed-connection verification. Hash consistency does not prove a current Chrome connection.
+- Add the public development journal, architecture and portfolio brief, reproduction demo, contribution guidance, license and third-party notices.
+- Add public packaging/validation automation and retain private state outside the distribution.
+- Preserve the 25-tool browser contracts; the optional desktop runtime remains supplied by its host.
+
+See [current validation](VALIDATION.md) for executed checks and their exact scope.
+
+## 0.4.0 — Recovery and feedback, November 28, 2026
+
+- Add recovery status/plans and shared feedback tools, expanding the catalog to 25 tools.
+- Preserve pending late reads; distinguish observation delays from actual transport failure.
+- Add explicit proof-bound stalled-read helper retirement and partial-frame diagnostics.
+- Add optional supported native recovery with fresh observations, cooperative coordination, receipts, and bounded ephemeral diagnostics.
+- Introduce shared sanitized failure/idea logging and a CLI for clients with older catalogs.
+
+## 0.3.1 — Capability adoption, November 27, 2026
+
+- Expose running/on-disk/adapter version distinctions and source fingerprints.
+- Make release information, capability lists, and documentation discoverable through existing status calls.
+- Preserve shared broker state while older clients discover newer capabilities.
+
+## 0.3.0 — Editor identity and observed targets, November 27, 2026
+
+- Repair a reproduced editor-read failure caused by stale cached iframe URLs after document replacement.
+- Add observation-bound control UIDs for duplicate accessible labels.
+- Report known selection/control state and distinguish read failure from prior-input outcomes.
+- Retain the limitation that the exact originally reported live editor was not retested.
+
+## 0.2.0 — Interaction coverage, November 26, 2026
+
+- Add keyboard input, accessible drag/drop, lease renewal, and closed-target reconciliation; 20 tools total.
+- Separate navigation acknowledgment from destination observation and support expected tab closure.
+- Add compact/paginated/subtree/text-context observations.
+- Publish lease TTL and request-ID argument constraints.
+
+## 0.1.0 — Shared coordination, November 22, 2026
+
+- Introduce one shared local coordinator with independent MCP client actors.
+- Add tab leases, epoch/document fencing, and durable action receipts.
+- Preserve uncertain outcomes rather than automatically replaying input.
+- Establish isolated-browser testing and session-preservation checks.

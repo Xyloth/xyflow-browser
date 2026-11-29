@@ -1,12 +1,12 @@
 # XyFlow running bug and idea log
 
 Every client should contribute to the same local improvement loop. Reporting is
-part of doing the task, not a reason to abandon it or ask James to repeat it.
+part of doing the task, not a reason to abandon it or ask the user to repeat it.
 
 ## What is captured
 
 - The broker automatically records classified failed browser operations in
-  the configured broker state directory (this installation uses
+  the configured broker state directory (the standard enrollment uses
   state/enrollment/broker-state/feedback.sqlite). Recovery incidents and retry budgets
   remain in the existing action ledger; there is no second recovery allowance.
 - The supported desktop helper records failures and recoveries in
@@ -74,7 +74,7 @@ the shared backlog does not allow taking over another agent's browser work.
 ## Coverage limits
 
 If an older chat lacks the new tools, reporting still works through the installed
-local CLI. Use the canonical project as the working directory, its existing
+local CLI. Use the intended installation as the working directory, its existing
 .venv/Scripts/python.exe, and module browser_workstation.feedback with operation
 report, list, or update plus --actor and an opaque workflow ID. Pass the same
 JSON fields on standard input (16 KiB maximum); list accepts an empty object.

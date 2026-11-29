@@ -1,0 +1,36 @@
+{
+  "product": "XyFlow Browser",
+  "version": "0.4.1",
+  "status": "source_release_verified",
+  "production_source_sha256": "54b1b2606c6b28158bd5eeb864f4ee55de2fb190cd9ff9fe0023ec8ce84b2e0c",
+  "validated_at_utc": "2026-11-29T13:19:58.503502+00:00",
+  "tools": 25,
+  "validation_scope": "public_source_release",
+  "python_tests": {
+    "run": 645,
+    "passed": 645,
+    "skipped": 0
+  },
+  "native_fixture_tests": {
+    "run": 43,
+    "passed": 43,
+    "skipped": 0
+  },
+  "local_demo_checks": 9,
+  "fresh_dependency_environment": true,
+  "user_profile_used": false,
+  "model_api_calls": 0,
+  "evidence": [
+    "evidence/public-python-validation.json",
+    "evidence/public-native-validation.json",
+    "evidence/public-installation-validation.json",
+    "evidence/public-demo-validation.json"
+  ],
+  "independent_ci": "See the Windows validation workflow for this commit; local evidence does not assert a CI outcome.",
+  "limitations": [
+    "Hash consistency is not a digital signature or security audit.",
+    "Source verification does not verify a recipient browser connection.",
+    "Optional native integration requires a separately supplied host runtime.",
+    "Chrome consent and protected authentication can still require interaction."
+  ]
+}

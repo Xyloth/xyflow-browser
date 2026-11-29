@@ -1,6 +1,6 @@
-# XyFlow recovery and continuous improvement — 0.4.0
+# XyFlow recovery and continuous improvement
 
-This release targets the observed November 27 failure chain: a slow browser read
+The recovery design introduced in 0.4.0 targets an observed failure chain: a slow browser read
 was treated as a broken connection, replacement required Chrome consent, and the
 desktop runtime could not observe the consent surface. It also gives every client
 a shared, durable place to report limitations and ideas. It does not make an
@@ -40,7 +40,7 @@ classification and logging without a model call for each heartbeat or retry.
 | Runtime/access/policy stop | Preserve evidence and state; continue independent permitted work if allowed | No alternate control path around the stop |
 | Work cannot progress after different supported recovery attempts | Log precise remaining blocker and next actionable step | No endless loop |
 
-The native helper uses the installed supported computer-use runtime. It does not
+The optional native helper requires a supported computer-use runtime supplied by its host; XyFlow does not distribute that runtime. It does not
 implement an alternative input driver, suppress consent, expose passwords, or
 interpret a window title as proof of its URL. Native observation and input remain
 separate: inspect the screenshot, then supply the matching observation token and
@@ -72,7 +72,9 @@ read-only checks of the user's existing controller, and actual native desktop
 validation. No simulation counts as a successful user-profile consent action.
 No browser acknowledgment alone counts as a task submission or completion.
 
-Activation must preserve the live journal, other actors' unresolved receipts,
-active leases, user tabs, Chrome and Codex. Prepared source is not an installed
-release. The release pointer changes only after the running source identity and
-connection have actually been verified.
+An authorized activation must preserve the live journal, other actors' unresolved receipts,
+active leases, user tabs, Chrome and the AI client. Prepared source is not a live
+connection. Public 0.4.1 metadata describes a verified source release; historical
+private-install records describe their prior connection validation. Source fingerprints
+and current connection state must be checked independently. Static metadata cannot
+prove that another user's Chrome is connected, and hashes are not digital signatures.
