@@ -69,9 +69,12 @@ def _on_disk_version(root):
 def release_status(root, startup_identity, running_version, build=None):
     """Self-description reaches old adapters through their unchanged status call.
 
-    The pointer describes the latest locally accepted release, not a remote
-    update service. Missing/malformed records never establish currency. This
-    performs bounded local reads only; it cannot reconnect or restart anything.
+    The pointer describes a local release record, not a remote update service
+    or a signature. A source release proves matching recorded source identity;
+    it does not establish installation, Chrome consent or current connectivity.
+    Historical installed receipts remain readable with their scope explicit.
+    Missing/malformed records never establish currency. This performs bounded
+    local reads only; it cannot reconnect or restart anything.
     """
     root = Path(root).resolve()
     build = build if build is not None else build_status(root, startup_identity)
@@ -97,6 +100,10 @@ def release_status(root, startup_identity, running_version, build=None):
         'release': {
             'pointer_state': 'missing', 'record_state': 'not_checked',
             'latest_verified': False,
+            'validation_scope': 'unverified',
+            'integrity_basis': 'local_sha256_consistency',
+            'connection_verified': False,
+            'recorded_connection_verified': False,
             'running_source_matches_release': False,
             'on_disk_source_matches_release': False,
             'running_version_matches_release': False,
@@ -131,12 +138,16 @@ def release_status(root, startup_identity, running_version, build=None):
     except (OSError, ValueError, UnicodeError, RecursionError):
         release['record_state'] = 'invalid_or_unreadable'
         return result
+    record_status = record.get('status')
     if (record.get('product') != 'XyFlow Browser' or record.get('version') != version
             or record.get('production_source_sha256') != digest
-            or record.get('status') != 'installed_connected_verified'):
+            or record_status not in ('installed_connected_verified', 'source_release_verified')):
         release['record_state'] = 'mismatch_or_unverified'
         return result
+    source_only = record_status == 'source_release_verified'
     release.update(record_state='matching_verified_record',
+                   validation_scope='source_release' if source_only else 'historical_installed_connection',
+                   recorded_connection_verified=not source_only,
                    running_source_matches_release=startup_identity == digest,
                    on_disk_source_matches_release=build.get('current_source_sha256') == digest,
                    running_version_matches_release=running_version == version,

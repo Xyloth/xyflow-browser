@@ -1,10 +1,10 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
   "mcpServers": {
-    "xyflow-browser": {
+    "xyflow-browser-public": {
       "type": "stdio",
-      "command": "C:\\XyFlow Browser\\.venv\\Scripts\\python.exe",
-      "args": ["C:\\XyFlow Browser\\run_mcp.py", "--pipe", "\\\\.\\pipe\\xyflow-browser-enrolled"]
+      "command": "__XYFLOW_PYTHON__",
+      "args": ["__XYFLOW_ADAPTER__", "--pipe", "\\\\.\\pipe\\xyflow-browser-public"]
     }
   }
 }

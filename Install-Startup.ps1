@@ -1,22 +1,21 @@
-param([switch]$ApproveStartup)
+[CmdletBinding()]
+param([switch]$ApproveStartup, [string]$Pipe = '\\.\pipe\xyflow-browser-public', [string]$ConfigPath = '', [ValidatePattern('^[A-Za-z0-9 _.-]{1,100}$')][string]$TaskName = 'XyFlow Browser Public Controller')
 $ErrorActionPreference = 'Stop'
-$taskName = 'XyFlow Browser Controller'
-$taskConfig = Join-Path $PSScriptRoot 'state\enrollment\broker.json'
-$taskPython = Join-Path $PSScriptRoot '.venv\Scripts\pythonw.exe'
-$taskBroker = Join-Path $PSScriptRoot 'run_broker.py'
-if (-not $ApproveStartup) {
-    Write-Output 'Prepared only. This adds one limited, current-user logon task for the browser broker, with at most three one-minute failure restarts. It does not launch Chrome or Codex, change their watchdogs, or alter Windows login.'
-    Write-Output 'After approving that exact change, rerun with -ApproveStartup.'
-    exit 0
-}
-if (-not (Test-Path -LiteralPath $taskConfig)) { throw 'Review and create the Chrome connection configuration first' }
-if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) { throw 'An existing task with this name is preserved; review it before replacing anything' }
-$taskUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-$taskArgs = '"' + $taskBroker + '" --config "' + $taskConfig + '" --pipe "\\.\pipe\xyflow-browser-enrolled"'
-$taskAction = New-ScheduledTaskAction -Execute $taskPython -Argument $taskArgs -WorkingDirectory $PSScriptRoot
-$taskTrigger = New-ScheduledTaskTrigger -AtLogOn -User $taskUser
-$taskPrincipal = New-ScheduledTaskPrincipal -UserId $taskUser -LogonType Interactive -RunLevel Limited
-$taskSettings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-$taskDefinition = New-ScheduledTask -Action $taskAction -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings -Description 'Current-user local browser broker. No model calls; no native authentication or application termination.'
-Register-ScheduledTask -TaskName $taskName -InputObject $taskDefinition | Select-Object TaskName,State
-Write-Output 'Startup task registered. It has not been started by this script.'
+. (Join-Path $PSScriptRoot 'scripts\Public-Common.ps1')
+Assert-XyFlowWindows
+Assert-XyFlowPipe $Pipe
+if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'state\enrollment\broker.json' }
+if ($TaskName -eq 'XyFlow Browser Controller') { throw 'The historical private startup task is reserved and will not be changed.' }
+if (-not $ApproveStartup) { Write-Output "Prepared only. -ApproveStartup adds '$TaskName', a limited current-user logon task with up to three one-minute failure restarts. It does not launch Chrome/Codex, run the task now, or alter Windows sign-in."; exit 0 }
+$python = Get-XyFlowPython $PSScriptRoot -Windowless
+$config = (Resolve-Path -LiteralPath $ConfigPath).Path
+if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) { throw 'An existing task has this name. It was preserved; choose a unique name after reviewing it.' }
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$arguments = Join-XyFlowArguments @((Join-Path $PSScriptRoot 'run_broker.py'),'--config',$config,'--pipe',$Pipe)
+$action = New-ScheduledTaskAction -Execute $python -Argument $arguments -WorkingDirectory $PSScriptRoot
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+$definition = New-ScheduledTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Public XyFlow browser broker. No model calls, Chrome/Codex launches or Windows sign-in changes.'
+Register-ScheduledTask -TaskName $TaskName -InputObject $definition | Select-Object TaskName,State
+Write-Output 'Startup task registered, but not started. Existing applications and tasks preserved.'
