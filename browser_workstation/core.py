@@ -1,0 +1,686 @@
+"""Durable coordination for one local browser broker.
+
+The ledger records execution state, never typed values or page content. An
+unknown mutation is never dispatched again, even following reconciliation.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import threading
+import time
+from urllib.parse import urlsplit
+
+from .errors import BrowserError
+
+
+class CoreError(Exception):
+    def __init__(self, code: str, message: str, *, retryable=False, ambiguous=False):
+        self.code, self.message = code, message
+        self.retryable, self.ambiguous = retryable, ambiguous
+        super().__init__(message)
+
+
+_DENIED = {"ACCESS_DENIED", "POLICY_DENIED", "AUTH_REQUIRED", "AUTHENTICATION_REQUIRED", "UNSUPPORTED_SCHEME",
+           "DENIED", "PERMISSION_DENIED", "SECURITY_STOP", "NOT_ENROLLED"}
+_RECOVERABLE = {"DISCONNECTED", "CONNECTION_CLOSED", "BACKEND_UNAVAILABLE", "TIMEOUT",
+                "STALE_ELEMENT", "STALE_SNAPSHOT", "TARGET_CLOSED", "TRANSPORT_ERROR", "SESSION_CHANGED"}
+_MUTATIONS = {"navigate", "click", "fill", "upload"}
+_BASE = {"page_id", "lease_token", "expected_epoch", "observation_token", "request_id", "expect"}
+_OBSERVATION_BYTES = 180 * 1024
+
+
+class Controller:
+    """Synchronous, thread-safe facade; one process may own each state directory."""
+
+    def __init__(self, backend, state_dir, *, clock=None, observation_ttl=30.0):
+        self.backend = backend
+        self.state_dir = Path(state_dir)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self._clock = clock or time.monotonic
+        self._observation_ttl = min(max(float(observation_ttl), 1), 60)
+        self._lock = threading.RLock()
+        self._closed = False
+        self._journal_fault = False
+        self._instance_id = secrets.token_hex(16)  # nonsecret journal generation, not an access token
+        self._fingerprint_capacity = 4096
+        self._owner_file = None
+        self._claim_state_directory()
+        try:
+            self._db = sqlite3.connect(self.state_dir / "actions.sqlite", timeout=5,
+                                       isolation_level=None, check_same_thread=False)
+            self._db.row_factory = sqlite3.Row
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=FULL")
+            self._db.execute("PRAGMA busy_timeout=5000")
+            self._db.executescript("""
+                CREATE TABLE IF NOT EXISTS actions (
+                  request_id TEXT PRIMARY KEY, client_id TEXT NOT NULL,
+                  operation TEXT NOT NULL, page_id INTEGER, state TEXT NOT NULL,
+                  error_code TEXT, verified INTEGER NOT NULL DEFAULT 0,
+                  created REAL NOT NULL, updated REAL NOT NULL,
+                  reconciliation TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+                  target_id TEXT, instance_id TEXT
+                );
+                CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            """)
+            columns = {row[1] for row in self._db.execute("PRAGMA table_info(actions)")}
+            for column in ("target_id", "instance_id"):
+                if column not in columns:
+                    self._db.execute(f"ALTER TABLE actions ADD COLUMN {column} TEXT")
+            self._db.execute("UPDATE actions SET state='unknown', error_code='BROKER_RESTART', "
+                             "updated=? WHERE state IN ('prepared','in_flight')", (time.time(),))
+            self._paused = self._db.execute("SELECT value FROM settings WHERE key='paused'").fetchone()
+            self._paused = bool(self._paused and self._paused[0] == "true")
+            self._backend_epoch = str(getattr(backend, "epoch", "unstarted"))
+            self._epoch = secrets.token_urlsafe(24)
+            self._leases = {}
+            self._observations = {}
+            self._fingerprints = {}
+            self._fingerprint_key = secrets.token_bytes(32)  # never persisted; not an access credential
+        except BaseException:
+            if hasattr(self, "_db"):
+                self._db.close()
+            self._release_state_directory()
+            raise
+
+    def _claim_state_directory(self):
+        self._owner_file = open(self.state_dir / "controller.lock", "a+b")
+        self._owner_file.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            try:
+                msvcrt.locking(self._owner_file.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                self._owner_file.close()
+                self._owner_file = None
+                raise CoreError("STATE_BUSY", "Another broker owns this state directory.") from None
+        else:
+            import fcntl
+            try:
+                fcntl.flock(self._owner_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                self._owner_file.close()
+                self._owner_file = None
+                raise CoreError("STATE_BUSY", "Another broker owns this state directory.") from None
+
+    def _release_state_directory(self):
+        if self._owner_file:
+            try:
+                self._owner_file.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(self._owner_file.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self._owner_file, fcntl.LOCK_UN)
+            finally:
+                self._owner_file.close()
+                self._owner_file = None
+
+    @property
+    def epoch(self):
+        with self._lock:
+            self._sync_epoch()
+            return self._epoch
+
+    def recover_client(self, client_id):
+        """Fence a departed adapter after IPC proves its process identity exited.
+
+        This is an internal broker hook, deliberately absent from dispatch. It
+        does not reconcile, delete, replay, or otherwise alter action receipts.
+        """
+        with self._lock:
+            if self._closed:
+                raise CoreError("CLOSED", "The controller is closed.")
+            self._identifier(client_id, "client_id")
+            leases = len(self._leases)
+            observations = len(self._observations)
+            self._leases = {k: v for k, v in self._leases.items() if v["client"] != client_id}
+            self._observations = {k: v for k, v in self._observations.items() if v["client"] != client_id}
+            return {"ok": True, "fenced_leases": leases - len(self._leases),
+                    "fenced_observations": observations - len(self._observations)}
+
+    def _sync_epoch(self, force=False):
+        current = str(getattr(self.backend, "epoch", "unstarted"))
+        if force or current != self._backend_epoch:
+            self._backend_epoch = current
+            self._epoch = secrets.token_urlsafe(24)
+            self._leases.clear()
+            self._observations.clear()
+
+    @staticmethod
+    def _identifier(value, label):
+        if not isinstance(value, str) or not 1 <= len(value) <= 128:
+            raise CoreError("INVALID_ARGUMENT", f"{label} must be a nonempty identifier of at most 128 characters.")
+        if any(not (ch.isalnum() or ch in "-_.:") for ch in value):
+            raise CoreError("INVALID_ARGUMENT", f"{label} contains unsupported characters.")
+        return value
+
+    @staticmethod
+    def _page_id(value):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise CoreError("INVALID_ARGUMENT", "page_id must be a nonnegative integer.")
+        return value
+
+    @staticmethod
+    def _url(value):
+        if not isinstance(value, str) or len(value) > 8192 or any(ord(c) < 32 for c in value):
+            raise CoreError("INVALID_URL", "A valid http or https URL is required.")
+        try:
+            parts = urlsplit(value)
+            valid = parts.scheme.lower() in {"http", "https"} and bool(parts.hostname)
+            valid = valid and parts.username is None and parts.password is None
+            _ = parts.port
+        except ValueError:
+            valid = False
+        if not valid:
+            raise CoreError("INVALID_URL", "Only http and https URLs without embedded credentials are supported.")
+        return value
+
+    def _schema(self, params, allowed, required=()):
+        if set(params) - set(allowed) or set(required) - set(params):
+            raise CoreError("INVALID_ARGUMENT", "The request has missing or unsupported fields.")
+
+    def dispatch(self, method, params, client_id):
+        with self._lock:
+            try:
+                if self._closed:
+                    raise CoreError("CLOSED", "The controller is closed.")
+                self._identifier(client_id, "client_id")
+                if not isinstance(params, dict) or not isinstance(method, str):
+                    raise CoreError("INVALID_ARGUMENT", "A method name and parameter object are required.")
+                self._sync_epoch()
+                self._prune()
+                return self._dispatch(method, params, client_id)
+            except CoreError as exc:
+                return self._error(exc.code, exc.message, exc.retryable, exc.ambiguous)
+            except BrowserError as exc:
+                code = self._backend_code(exc)
+                return self._error(code, "The browser operation did not complete. Inspect connection status.",
+                                   code in _RECOVERABLE, bool(getattr(exc, "ambiguous", False)))
+            except (ValueError, TypeError, KeyError, UnicodeError):
+                return self._error("INVALID_ARGUMENT", "The request could not be validated.")
+            except Exception:
+                return self._error("INTERNAL_ERROR", "The controller encountered an internal error; no automatic retry was performed.")
+
+    @staticmethod
+    def _error(code, message, retryable=False, ambiguous=False):
+        return {"ok": False, "error": {"code": code, "message": message,
+                                        "retryable": retryable, "ambiguous": ambiguous}}
+
+    @staticmethod
+    def _backend_code(exc):
+        value = str(getattr(exc, "code", "BACKEND_ERROR")).upper().replace("-", "_")
+        known = _DENIED | _RECOVERABLE | {"BACKEND_ERROR", "NOT_FOUND", "INVALID_ARGUMENT", "INVALID_URL",
+                                        "AMBIGUOUS_TARGET", "UNSUPPORTED", "NOT_CONNECTED", "CANCELLED", "PAGE_MISSING",
+                                        "NAVIGATION_FAILED", "INVALID_REQUEST", "PROTOCOL_ERROR"}
+        return value if value in known else "BACKEND_ERROR"
+
+    def _prune(self):
+        now = self._clock()
+        self._leases = {k: v for k, v in self._leases.items() if v["expires"] > now}
+        self._observations = {k: v for k, v in self._observations.items() if v["expires"] > now}
+
+    def _dispatch(self, method, p, client):
+        if method == "status":
+            self._schema(p, ())
+            unresolved = self._db.execute("SELECT COUNT(*) FROM actions WHERE state IN ('prepared','in_flight','unknown') AND reconciliation IS NULL").fetchone()[0]
+            own_unresolved = self._db.execute("SELECT * FROM actions WHERE state IN ('prepared','in_flight','unknown') AND client_id=? "
+                                              "ORDER BY created DESC LIMIT 50", (client,)).fetchall()
+            return {"ok": True, "epoch": self._epoch, "backend_epoch": self._backend_epoch,
+                    "paused": self._paused, "journal_available": not self._journal_fault, "unresolved_actions": unresolved,
+                    "fingerprint_cache": {"entries": len(self._fingerprints), "capacity": self._fingerprint_capacity},
+                    "unresolved_receipts": [self._receipt(row) for row in own_unresolved],
+                    "leases": [{"page_id": k, "client_id": v["client"],
+                                "expires_in": max(0, v["expires"] - self._clock())}
+                               for k, v in self._leases.items()]}
+        if method in {"pause", "resume"}:
+            self._schema(p, ())
+            paused = method == "pause"
+            self._journal_write("INSERT OR REPLACE INTO settings(key,value) VALUES('paused',?)",
+                                ("true" if paused else "false",))
+            self._paused = paused
+            self._leases.clear()
+            self._observations.clear()
+            return {"ok": True, "paused": self._paused, "epoch": self._epoch}
+        if method == "list_pages":
+            self._schema(p, ())
+            pages = self._read(self.backend.list_pages)
+            return {"ok": True, "epoch": self._epoch, "pages": pages}
+        if method == "reconnect":
+            self._schema(p, ())
+            # Invalidates all prior handles even if reconnect itself fails.
+            self._sync_epoch(force=True)
+            try:
+                self.backend.reconnect()
+            finally:
+                self._sync_epoch(force=True)
+            return {"ok": True, "epoch": self._epoch, "reconnected": True}
+        if method == "observe":
+            self._schema(p, {"page_id", "role", "name_contains"}, {"page_id"})
+            for name, limit in (("role", 100), ("name_contains", 1000)):
+                if name in p and (not isinstance(p[name], str) or not 1 <= len(p[name]) <= limit):
+                    raise CoreError("INVALID_ARGUMENT", "Observation filters must be nonempty bounded text.")
+            page_id = self._page_id(p["page_id"])
+            page = self._read(lambda: self.backend.observe(page_id), target_bound=True)
+            token = secrets.token_urlsafe(24)
+            self._observations[token] = {"client": client, "page_id": page_id, "epoch": self._epoch,
+                                         "expires": self._clock() + self._observation_ttl,
+                                         "url": page.get("url"), "document_id": page.get("document_id"),
+                                         "target_id": page.get("target_id")}
+            if len(self._observations) > 256:
+                oldest = min(self._observations, key=lambda k: self._observations[k]["expires"])
+                del self._observations[oldest]
+            return {"ok": True, "epoch": self._epoch, "observation_token": token,
+                    "page": self._bounded_observation(page, p)}
+        if method == "acquire":
+            self._schema(p, {"page_id", "ttl"}, {"page_id"})
+            self._active()
+            page_id = self._page_id(p["page_id"])
+            ttl = p.get("ttl", 60)
+            if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not 1 <= ttl <= 120:
+                raise CoreError("INVALID_ARGUMENT", "Lease ttl must be between 1 and 120 seconds.")
+            if page_id in self._leases:
+                raise CoreError("LEASE_BUSY", "This page already has a live mutation lease.", retryable=True)
+            if page_id not in {page.get("id", page.get("page_id")) for page in self._read(self.backend.list_pages, target_bound=True)}:
+                raise CoreError("PAGE_NOT_FOUND", "The requested page no longer exists.")
+            token = secrets.token_urlsafe(24)
+            self._leases[page_id] = {"client": client, "token": token, "epoch": self._epoch,
+                                     "expires": self._clock() + ttl}
+            return {"ok": True, "page_id": page_id, "lease_token": token,
+                    "epoch": self._epoch, "expires_in": ttl}
+        if method == "release":
+            self._schema(p, {"page_id", "lease_token"}, {"page_id", "lease_token"})
+            page_id = self._page_id(p["page_id"])
+            lease = self._leases.get(page_id)
+            if not lease or lease["client"] != client or not hmac.compare_digest(str(p["lease_token"]), lease["token"]):
+                raise CoreError("LEASE_INVALID", "The page lease is absent, expired, or belongs to another client.")
+            del self._leases[page_id]
+            return {"ok": True, "released": True}
+        if method == "receipt":
+            self._schema(p, {"request_id"}, {"request_id"})
+            row = self._owned_receipt(p["request_id"], client)
+            return {"ok": True, "receipt": self._receipt(row)}
+        if method == "reconcile":
+            return self._reconcile(p, client)
+        if method == "open_page":
+            self._schema(p, {"url", "request_id", "expected_epoch"}, {"url", "request_id", "expected_epoch"})
+            self._url(p["url"])
+            replay = self._existing(method, p, client)
+            if replay is not None:
+                return replay
+            self._active()
+            self._check_epoch(p)
+            self._check_unresolved(None)
+            return self._mutate(method, p, client, lambda: self.backend.new_page(p["url"]))
+        if method == "screenshot":
+            self._schema(p, {"page_id"}, {"page_id"})
+            page_id = self._page_id(p["page_id"])
+            return {"ok": True, "epoch": self._epoch,
+                    "result": self._read(lambda: self.backend.execute("screenshot", page_id, {}), target_bound=True)}
+        if method in _MUTATIONS:
+            extra = {"navigate": {"url"}, "click": {"target"}, "fill": {"target", "value"},
+                     "upload": {"target", "file_path"}}[method]
+            self._schema(p, _BASE | extra, (_BASE - {"expect"}) | extra)
+            page_id = self._page_id(p["page_id"])
+            if method == "navigate":
+                self._url(p["url"])
+            elif method == "fill":
+                if not isinstance(p["value"], str) or len(p["value"]) > 65536:
+                    raise CoreError("INVALID_ARGUMENT", "Fill value must be text of at most 65536 characters.")
+            elif method == "upload":
+                if not isinstance(p["file_path"], str) or not Path(p["file_path"]).is_absolute():
+                    raise CoreError("INVALID_ARGUMENT", "Upload requires an explicit absolute file path.")
+            self._validate_expect(p.get("expect"))
+            replay = self._existing(method, p, client)
+            if replay is not None:
+                return replay
+            self._active()
+            self._check_epoch(p)
+            self._check_lease(page_id, p, client)
+            observation = self._check_observation(page_id, p, client)
+            self._check_unresolved(page_id, observation.get("target_id"))
+            fresh = self._read(lambda: self.backend.observe(page_id), target_bound=True)
+            # A browser or document change invalidates the actor's prior intent.
+            self._check_epoch(p)
+            self._check_lease(page_id, p, client)
+            self._check_observation(page_id, p, client)
+            if (fresh.get("url") != observation["url"] or fresh.get("document_id") != observation.get("document_id")
+                    or fresh.get("target_id") != observation.get("target_id")):
+                self._invalidate_page(page_id)
+                raise CoreError("PAGE_CHANGED", "The page navigated after observation; observe it again.", retryable=True)
+            self._check_unresolved(page_id, fresh.get("target_id"))
+            args = {"url": p["url"]} if method == "navigate" else {"uid": self._resolve(fresh, p["target"])}
+            if method == "fill":
+                args["value"] = p["value"]
+            if method == "upload":
+                args["file_path"] = p["file_path"]
+            return self._mutate(method, p, client, lambda: self.backend.execute(method, page_id, args),
+                                target_id=fresh.get("target_id"))
+        raise CoreError("UNKNOWN_METHOD", "The requested controller method is not supported.")
+
+    def _read(self, fn, *, target_bound=False):
+        """Retry reads at most once, but never carry numeric IDs across epochs.
+
+        A fresh page listing may be retried after reconnect. An observation,
+        screenshot, lease lookup or verification tied to an old numeric page
+        ID instead requires the caller to relist and bind its intended target.
+        """
+        initial_epoch = self._epoch
+        def check_target_epoch():
+            if target_bound and self._epoch != initial_epoch:
+                raise CoreError("STALE_EPOCH", "The browser connection changed. Relist pages and rebind the intended target before reading or acting.", retryable=True)
+        for attempt in range(2):
+            try:
+                value = fn()
+                self._sync_epoch()
+                check_target_epoch()
+                return value
+            except BrowserError as exc:
+                self._sync_epoch()
+                check_target_epoch()
+                code = self._backend_code(exc)
+                if attempt or code not in _RECOVERABLE or code in _DENIED:
+                    raise
+                # SESSION_CHANGED may mean a document raced the snapshot, or
+                # that the backend already reconnected. Neither needs another
+                # forced transport reconnect/consent prompt. Epoch checks above
+                # still forbid reusing a numeric target after a real reconnect.
+                if code not in {"STALE_ELEMENT", "STALE_SNAPSHOT", "SESSION_CHANGED"}:
+                    try:
+                        self.backend.reconnect()
+                    finally:
+                        self._sync_epoch(force=True)
+                    check_target_epoch()
+        raise CoreError("BACKEND_ERROR", "The read could not be completed.")
+
+    @staticmethod
+    def _bounded_observation(page, filters):
+        """Bound UTF-8 wire output without truncating any returned element name.
+
+        Filters change only the visible excerpt. The observation token retains
+        the complete document identity, and preflight resolves against the full
+        fresh element set, so filtering cannot hide an ambiguous target.
+        """
+        def size(value):
+            return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        def bounded_text(value, budget):
+            if not isinstance(value, str):
+                return ""
+            return value.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+        role = filters.get("role")
+        text = filters.get("name_contains", "").casefold()
+        matched = [element for element in page.get("elements", [])
+                   if (role is None or element.get("role") == role)
+                   and text in str(element.get("name", "")).casefold()]
+        result = {key: page.get(key) for key in ("page_id", "epoch", "document_id", "target_id")}
+        result.update(url=bounded_text(page.get("url"), 32768), title=bounded_text(page.get("title"), 4096),
+                      elements=[], snapshot="", matched_count=len(matched), returned_count=0,
+                      filtered=bool(role is not None or text), truncated=False,
+                      snapshot_source="selected_elements", frame_count=len(page.get("frames", [])))
+        metadata_truncated = result["url"] != page.get("url", "") or result["title"] != page.get("title", "")
+        used = size(result)
+        lines = []
+        # Reserve bytes for counters and the enclosing controller/IPC envelope.
+        limit = _OBSERVATION_BYTES - 2048
+        for element in matched:
+            line = f'uid={element.get("uid", "")} {element.get("role", "")} {json.dumps(element.get("name", ""), ensure_ascii=False)}'
+            cost = size(element) + 1 + size(line) - 2 + (2 if lines else 0)
+            if used + cost > limit:
+                break
+            result["elements"].append(element)
+            lines.append(line)
+            used += cost
+        result["snapshot"] = "\n".join(lines)
+        result["returned_count"] = len(lines)
+        result["truncated"] = metadata_truncated or len(lines) < len(matched)
+        if not result["filtered"]:
+            original = page.get("snapshot", "")
+            candidate = {**result, "snapshot": original, "snapshot_source": "full"}
+            if isinstance(original, str) and size(candidate) <= limit:
+                result = candidate
+            else:
+                result["truncated"] = True
+        return result
+
+    def _active(self):
+        if self._journal_fault:
+            raise CoreError("JOURNAL_UNAVAILABLE", "Action journaling failed. Restore storage and restart the broker before further mutations.")
+        if self._paused:
+            raise CoreError("PAUSED", "The controller is paused. Reading remains available.")
+
+    def _check_unresolved(self, page_id, target_id=None):
+        if page_id is None:
+            row = self._db.execute("SELECT 1 FROM actions WHERE page_id IS NULL AND state IN ('prepared','in_flight','unknown') AND reconciliation IS NULL LIMIT 1").fetchone()
+        elif target_id:
+            row = self._db.execute("SELECT 1 FROM actions WHERE (target_id=? OR (target_id IS NULL AND page_id=?)) "
+                                   "AND state IN ('prepared','in_flight','unknown') AND reconciliation IS NULL LIMIT 1",
+                                   (target_id, page_id)).fetchone()
+        else:
+            row = self._db.execute("SELECT 1 FROM actions WHERE page_id=? AND state IN ('prepared','in_flight','unknown') AND reconciliation IS NULL LIMIT 1", (page_id,)).fetchone()
+        if row:
+            raise CoreError("UNRESOLVED_ACTION", "An earlier action on this target has an unknown outcome. Observe and reconcile it before a new mutation.", ambiguous=True)
+
+    def _check_epoch(self, p):
+        if p.get("expected_epoch") != self._epoch:
+            raise CoreError("STALE_EPOCH", "The broker or browser connection changed; refresh state and acquire a new lease.", retryable=True)
+
+    def _check_lease(self, page_id, p, client):
+        lease = self._leases.get(page_id)
+        if not lease or lease["expires"] <= self._clock() or lease["client"] != client or lease["epoch"] != self._epoch:
+            raise CoreError("LEASE_INVALID", "The page lease is absent, expired, or belongs to another client.")
+        if not isinstance(p.get("lease_token"), str) or not hmac.compare_digest(p["lease_token"], lease["token"]):
+            raise CoreError("LEASE_INVALID", "The page lease fencing token does not match.")
+
+    def _check_observation(self, page_id, p, client):
+        token = p.get("observation_token")
+        observation = self._observations.get(token) if isinstance(token, str) else None
+        if not observation or observation["expires"] <= self._clock() or observation["client"] != client or observation["page_id"] != page_id or observation["epoch"] != self._epoch:
+            raise CoreError("STALE_OBSERVATION", "A fresh observation for this client and page is required.", retryable=True)
+        return observation
+
+    @staticmethod
+    def _resolve(page, target):
+        if not isinstance(target, dict) or set(target) - {"role", "name", "exact"} or not isinstance(target.get("role"), str) or not isinstance(target.get("name"), str) or target.get("exact", True) is not True:
+            raise CoreError("INVALID_TARGET", "Target requires an exact role and accessible name, not a cached element UID.")
+        matches = [e for e in page.get("elements", []) if e.get("role") == target["role"] and e.get("name") == target["name"]]
+        if len(matches) != 1:
+            code = "TARGET_NOT_FOUND" if not matches else "AMBIGUOUS_TARGET"
+            raise CoreError(code, "The target must match exactly one fresh accessible element.", retryable=not matches)
+        if matches[0].get("disabled") or not isinstance(matches[0].get("uid"), str):
+            raise CoreError("TARGET_UNAVAILABLE", "The target is disabled or has no current input identifier.")
+        return matches[0]["uid"]
+
+    def _fingerprint(self, method, p):
+        intent = {k: v for k, v in p.items() if k not in {"request_id", "lease_token", "observation_token", "expected_epoch"}}
+        data = json.dumps([method, intent], sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return hmac.new(self._fingerprint_key, data, hashlib.sha256).digest()
+
+    def _existing(self, method, p, client):
+        request_id = self._identifier(p.get("request_id"), "request_id")
+        row = self._db.execute("SELECT * FROM actions WHERE request_id=?", (request_id,)).fetchone()
+        if row is None:
+            return None
+        if row["client_id"] != client:
+            raise CoreError("REQUEST_OWNER_MISMATCH", "The request identifier belongs to another client.")
+        if row["operation"] != method or row["page_id"] != p.get("page_id"):
+            raise CoreError("REQUEST_CONFLICT", "The request identifier was already used for a different action.")
+        prior = self._fingerprints.get(request_id)
+        if prior is not None and not hmac.compare_digest(prior, self._fingerprint(method, p)):
+            raise CoreError("REQUEST_CONFLICT", "The request identifier was already used for different arguments.")
+        response = {"ok": row["state"] == "succeeded", "replayed": True, "dispatched": False,
+                    "payload_match": "verified_in_memory", "receipt": self._receipt(row)}
+        if prior is None:
+            response.update(self._error("REQUEST_PAYLOAD_UNVERIFIED",
+                "The original receipt is returned without executing anything. Its arguments cannot be matched after a restart or fingerprint-cache eviction; inspect the receipt and destination before deciding on a new request."))
+            response["payload_match"] = ("not_available_after_cache_eviction" if row["instance_id"] == self._instance_id
+                                         else "not_available_after_restart")
+        return response
+
+    @staticmethod
+    def _validate_expect(expect):
+        if expect is None:
+            return
+        if not isinstance(expect, dict) or not expect or set(expect) - {"url", "text"}:
+            raise CoreError("INVALID_ARGUMENT", "Postcondition supports url and/or text.")
+        if any(not isinstance(v, str) or not v or len(v) > 8192 for v in expect.values()):
+            raise CoreError("INVALID_ARGUMENT", "Postcondition values must be nonempty bounded text.")
+
+    def _mutate(self, method, p, client, action, *, target_id=None):
+        request_id = p["request_id"]
+        fingerprint = self._fingerprint(method, p)
+        now = time.time()
+        self._journal_write("INSERT INTO actions(request_id,client_id,operation,page_id,state,created,updated,target_id,instance_id) VALUES(?,?,?,?,?,?,?,?,?)",
+                            (request_id, client, method, p.get("page_id"), "prepared", now, now, target_id, self._instance_id))
+        self._fingerprints[request_id] = fingerprint
+        while len(self._fingerprints) > self._fingerprint_capacity:
+            self._fingerprints.pop(next(iter(self._fingerprints)))
+        self._journal_write("UPDATE actions SET state='in_flight', attempts=1, updated=? WHERE request_id=?",
+                            (time.time(), request_id))
+        result = None
+        execution_returned = False
+        try:
+            result = action()
+            execution_returned = True
+            if (not isinstance(result, dict) or ('ok' in result and result['ok'] is not True)
+                    or ('completed' in result and result['completed'] is not True)):
+                raise BrowserError("protocol_error", "The backend returned an invalid mutation receipt.", ambiguous=True)
+            self._sync_epoch()
+            verified = False
+            expect = p.get("expect")
+            if expect:
+                after = self._read(lambda: self.backend.observe(p["page_id"]), target_bound=True)
+                if not target_id or after.get("target_id") != target_id:
+                    raise BrowserError("protocol_error", "The action destination identity could not be verified.", ambiguous=True)
+                verified = ("url" not in expect or after.get("url") == expect["url"])
+                verified = verified and ("text" not in expect or expect["text"] in after.get("snapshot", ""))
+                if not verified:
+                    self._finish(request_id, "unknown", "POSTCONDITION_UNCONFIRMED")
+                    return {"ok": False, "receipt": self._receipt_by_id(request_id),
+                            "error": {"code": "POSTCONDITION_UNCONFIRMED", "message": "The input returned, but its requested effect is unconfirmed. Do not resend it.",
+                                      "retryable": False, "ambiguous": True}}
+            self._finish(request_id, "succeeded", None, verified)
+            return {"ok": True, "result": result, "receipt": self._receipt_by_id(request_id),
+                    "verification": "postcondition_passed" if verified else "tool_returned_only"}
+        except BrowserError as exc:
+            code = self._backend_code(exc)
+            ambiguous = bool(getattr(exc, "ambiguous", False)) or execution_returned
+            state = "unknown" if ambiguous else "failed"
+            self._finish(request_id, state, code)
+            return {**self._error(code, "The mutation was not automatically retried. Inspect its receipt before deciding what to do next.", False, ambiguous),
+                    "receipt": self._receipt_by_id(request_id)}
+        except CoreError as exc:
+            # The browser may already have acted. A failed durable completion
+            # must not be converted into a definite failure or another attempt.
+            error = self._error(exc.code, exc.message, False, True)
+            if not self._journal_fault:
+                self._finish(request_id, "unknown", exc.code)
+                error['receipt'] = self._receipt_by_id(request_id)
+            return error
+        except Exception:
+            self._finish(request_id, "unknown", "UNKNOWN_EXECUTION_OUTCOME")
+            return {**self._error("UNKNOWN_EXECUTION_OUTCOME", "The mutation outcome is uncertain. Do not resend it.", False, True),
+                    "receipt": self._receipt_by_id(request_id)}
+        finally:
+            if p.get("page_id") is not None:
+                self._invalidate_page(p["page_id"])
+
+    def _invalidate_page(self, page_id):
+        self._observations = {k: v for k, v in self._observations.items() if v["page_id"] != page_id}
+
+    def _journal_write(self, statement, parameters=(), *, ambiguous=False):
+        try:
+            return self._db.execute(statement, parameters)
+        except sqlite3.Error:
+            self._journal_fault = True
+            raise CoreError("JOURNAL_UNAVAILABLE", "Action journaling failed. Restore storage and restart the broker before further mutations.",
+                            ambiguous=ambiguous) from None
+
+    def _finish(self, request_id, state, code=None, verified=False):
+        self._journal_write("UPDATE actions SET state=?,error_code=?,verified=?,updated=? WHERE request_id=?",
+                            (state, code, int(verified), time.time(), request_id), ambiguous=True)
+
+    def _receipt_by_id(self, request_id):
+        return self._receipt(self._db.execute("SELECT * FROM actions WHERE request_id=?", (request_id,)).fetchone())
+
+    @staticmethod
+    def _receipt(row):
+        return {"request_id": row["request_id"], "operation": row["operation"], "page_id": row["page_id"],
+                "target_id": row["target_id"],
+                "state": row["state"], "error_code": row["error_code"], "outcome_verified": bool(row["verified"]),
+                "dispatch_attempts": row["attempts"], "created_at": row["created"], "updated_at": row["updated"],
+                "reconciliation": row["reconciliation"]}
+
+    def _owned_receipt(self, request_id, client):
+        self._identifier(request_id, "request_id")
+        row = self._db.execute("SELECT * FROM actions WHERE request_id=?", (request_id,)).fetchone()
+        if row is None:
+            raise CoreError("REQUEST_NOT_FOUND", "No receipt exists for this request.")
+        if row["client_id"] != client:
+            raise CoreError("REQUEST_OWNER_MISMATCH", "The request identifier belongs to another client.")
+        return row
+
+    def _reconcile(self, p, client):
+        self._schema(p, {"request_id", "observed_outcome", "page_id", "expected_epoch", "observation_token", "expect"},
+                     {"request_id", "observed_outcome", "page_id", "expected_epoch", "observation_token"})
+        row = self._owned_receipt(p["request_id"], client)
+        if row["state"] != "unknown":
+            raise CoreError("RECONCILIATION_NOT_NEEDED", "Only unknown outcomes accept a reconciliation record.")
+        if p["observed_outcome"] not in {"succeeded", "failed", "not_executed"}:
+            raise CoreError("INVALID_ARGUMENT", "Observed outcome must be succeeded, failed, or not_executed.")
+        page_id = self._page_id(p["page_id"])
+        self._check_epoch(p)
+        observation = self._check_observation(page_id, p, client)
+        if (row["page_id"] is not None and row["page_id"] != page_id
+                and (not row["target_id"] or row["target_id"] != observation.get("target_id"))):
+            raise CoreError("RECONCILIATION_TARGET_MISMATCH", "The observation belongs to a different page.")
+        self._validate_expect(p.get("expect"))
+        if row["reconciliation"] and row["reconciliation"] != p["observed_outcome"]:
+            raise CoreError("RECONCILIATION_CONFLICT", "The recorded reconciliation cannot be silently changed.")
+        verified = False
+        if p.get("expect"):
+            if p["observed_outcome"] != "succeeded":
+                raise CoreError("INVALID_ARGUMENT", "Automatic postcondition verification supports only a reported success.")
+            fresh = self._read(lambda: self.backend.observe(page_id), target_bound=True)
+            self._check_epoch(p)
+            self._check_observation(page_id, p, client)
+            if (fresh.get("url") != observation["url"] or fresh.get("document_id") != observation.get("document_id")
+                    or fresh.get("target_id") != observation.get("target_id")):
+                raise CoreError("PAGE_CHANGED", "The reconciliation page changed; observe it again.", retryable=True)
+            if not row["target_id"] or row["target_id"] != fresh.get("target_id"):
+                raise CoreError("RECONCILIATION_IDENTITY_UNPROVEN", "The original browser target cannot be matched. Omit expect only to record an explicit client-reported outcome.", ambiguous=True)
+            expected = p["expect"]
+            verified = ("url" not in expected or fresh.get("url") == expected["url"])
+            verified = verified and ("text" not in expected or expected["text"] in fresh.get("snapshot", ""))
+            if not verified:
+                raise CoreError("POSTCONDITION_UNCONFIRMED", "The reconciliation postcondition is not present.", ambiguous=True)
+        # Without a supported postcondition this remains explicitly a client's
+        # report, not independent proof. The original request is never replayed.
+        self._journal_write("UPDATE actions SET reconciliation=?,state=?,error_code=?,verified=?,updated=? WHERE request_id=?",
+                            (p["observed_outcome"], "succeeded" if verified else row["state"],
+                             None if verified else row["error_code"], int(verified), time.time(), p["request_id"]))
+        return {"ok": True, "receipt": self._receipt_by_id(p["request_id"]),
+                "verification": "postcondition_passed" if verified else "client_reported_with_fresh_observation", "automatic_replay_allowed": False}
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self.backend.close()
+            finally:
+                self._db.close()
+                self._release_state_directory()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()

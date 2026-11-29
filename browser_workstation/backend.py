@@ -1,0 +1,779 @@
+"""Pinned Google DevTools backend, with a private owned-browser test mode.
+
+Only stdout JSON-RPC protocol is read. No backend/page text is written to logs.
+The test browser is a new headless Chrome process with a unique profile. Existing
+Chrome processes and profiles are never selected, closed, or modified.
+"""
+from __future__ import annotations
+
+import ipaddress
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import subprocess
+import threading
+import time
+import unicodedata
+from urllib.parse import urlsplit, urlunsplit
+import uuid
+
+from .errors import BrowserError
+
+
+MAX_FRAME = 24 * 1024 * 1024
+MAX_SNAPSHOT_NODES = 10000
+_EOF = object()
+
+
+def safe_url(url: str) -> str:
+    """Remove credentials/query/fragment from diagnostic URL representations."""
+    try:
+        p = urlsplit(url)
+        host = p.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        if p.port:
+            host += f":{p.port}"
+        return urlunsplit((p.scheme, host, p.path, "", ""))
+    except (ValueError, TypeError):
+        return "[invalid URL]"
+
+
+def origin(url: str) -> str:
+    try:
+        if not isinstance(url, str) or any(ord(c) <= 32 or ord(c) == 127 for c in url) or "\\" in url:
+            raise ValueError()
+        p = urlsplit(url)
+        if p.scheme not in ("http", "https") or not p.hostname or p.username is not None or p.password is not None:
+            raise ValueError()
+        host = unicodedata.normalize("NFC", p.hostname.lower())
+        if any(c in host for c in "*?[]{}()%\\/"):
+            raise ValueError()
+        if ":" in host:
+            host = f"[{ipaddress.IPv6Address(host).compressed}]"
+        else:
+            ascii_host = host.encode("idna").decode("ascii")
+            # The built-in IDNA2003 codec folds characters such as sharp-s;
+            # reject lossy mappings instead of conflating distinct modern
+            # browser origins. Ordinary international labels normalize safely.
+            if any(ord(c) > 127 for c in host) and ascii_host.encode("ascii").decode("idna") != host:
+                raise ValueError()
+            if not re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?", ascii_host) or len(ascii_host) > 253:
+                raise ValueError()
+            if any(len(label) > 63 for label in ascii_host.rstrip(".").split(".")):
+                raise ValueError()
+            host = ascii_host
+        port = p.port if p.port is not None else (443 if p.scheme == "https" else 80)
+        if not 1 <= port <= 65535:
+            raise ValueError()
+        return f"{p.scheme}://{host}:{port}"
+    except (ValueError, TypeError, UnicodeError):
+        raise BrowserError("invalid_request", "An HTTP(S) URL without embedded credentials is required.") from None
+
+
+def _loopback_origin(url: str) -> str:
+    p = urlsplit(url)
+    host = p.hostname or ""
+    try:
+        local = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        local = False
+    if not local:
+        raise BrowserError("access_denied", "Test mode permits only explicitly configured loopback origins.")
+    return origin(url)
+
+
+def classify_failure(text: str, mutation: bool) -> BrowserError:
+    """Classify without returning raw backend text (which may contain secrets)."""
+    t = text.lower()
+    if any(x in t for x in ("open dialog", "dialog is open", "dialog blocked", "authentication required")):
+        return BrowserError("authentication_required", "A browser dialog requires explicit handling; this backend will not dismiss it automatically.", ambiguous=mutation)
+    if any(x in t for x in ("could not find option with text", 'require "true" or "false"')):
+        return BrowserError("invalid_control_value", "The control does not accept this value; inspect its current choices and state.", ambiguous=mutation)
+    if any(x in t for x in ("not allowed", "access denied", "cannot be scripted", "permission denied", "user rejected", "consent denied", "consent declined", "policy denied", "policy violation", "blocked by policy", "blocked by security", "blocked by blocklist", "denied by policy")):
+        return BrowserError("access_denied", "The browser denied this operation; no fallback or automatic retry is allowed.", ambiguous=mutation)
+    if "could not connect to chrome" in t:
+        return BrowserError("connection_unavailable", "Chrome is unavailable or its explicit connection permission has not been enabled; this controller will not change that setting.", ambiguous=mutation)
+    if "no snapshot found" in t:
+        return BrowserError("stale_snapshot", "The browser snapshot is unavailable; obtain a new observation.", ambiguous=mutation)
+    if "failed to interact with the element" in t and any(x in t for x in ("timeout", "timed out", "did not become interactive")):
+        return BrowserError("interaction_timeout", "The element did not become interactive before the deadline; the existing browser connection is retained.", ambiguous=mutation)
+    if any(x in t for x in ("element not found", "no node with", "stale", "element is not attached", "was detached", "no longer exists")) or \
+            re.search(r'element (?:with )?uid\b.*\bnot found\b', t):
+        return BrowserError("stale_element", "The observed element is no longer available; obtain a new observation.", ambiguous=mutation)
+    if any(x in t for x in ("no page", "page not found", "page with id", "invalid page")):
+        return BrowserError("page_missing", "The selected page no longer exists; re-list pages.", ambiguous=mutation)
+    if any(x in t for x in ("timeout", "timed out")):
+        return BrowserError("timeout", "The browser operation timed out; inspect the destination before repeating an action.", ambiguous=mutation)
+    if any(x in t for x in ("connection closed", "target closed", "session closed", "disconnected", "socket")):
+        return BrowserError("disconnected", "The browser connection was lost; reconcile any in-flight action before reconnecting.", ambiguous=mutation)
+    return BrowserError("backend_error", "The browser backend rejected or failed this operation; inspect current state.", ambiguous=mutation)
+
+
+class StdioRPC:
+    """Bounded newline JSON-RPC client. A timed-out connection becomes tainted.
+
+    No request is retried. Unknown server-initiated requests are refused. A late
+    response cannot be mistaken for the next operation because IDs are unique.
+    """
+    def __init__(self, command, *, env=None, cwd=None, timeout=30, process_factory=subprocess.Popen):
+        self.timeout = timeout
+        self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._pending = {}
+        self._serial = 0
+        self.tainted = False
+        self.closed = False
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        self.process = process_factory(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, env=env, cwd=cwd, creationflags=flags)
+        self._reader = threading.Thread(target=self._read, daemon=True, name="browser-mcp-reader")
+        self._reader.start()
+
+    def _read(self):
+        try:
+            while True:
+                line = self.process.stdout.readline(MAX_FRAME + 1)
+                if not line:
+                    break
+                if len(line) > MAX_FRAME or not line.endswith(b"\n"):
+                    self.tainted = True
+                    break
+                try:
+                    payload = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self.tainted = True
+                    break
+                if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
+                    self.tainted = True
+                    break
+                if "method" in payload:
+                    if "id" in payload:
+                        # The backend has no authority to enroll permissions or execute host calls.
+                        self._send({"jsonrpc": "2.0", "id": payload["id"],
+                                    "error": {"code": -32601, "message": "Server-initiated method not supported"}})
+                    continue
+                if type(payload.get("id")) is not int or payload["id"] < 1 or \
+                        ("result" in payload) == ("error" in payload):
+                    self.tainted = True
+                    break
+                with self._lock:
+                    waiter = self._pending.get(payload.get("id"))
+                if waiter:
+                    try:
+                        waiter.put_nowait(payload)
+                    except queue.Full:
+                        self.tainted = True
+                        break
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.closed = True
+            with self._lock:
+                waiters = list(self._pending.values())
+            for waiter in waiters:
+                try:
+                    waiter.put_nowait(_EOF)
+                except queue.Full:
+                    pass
+
+    def _send(self, payload):
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        if len(encoded) > MAX_FRAME:
+            raise BrowserError("invalid_request", "The browser request exceeds the size limit.")
+        with self._lock:
+            if self.closed or self.tainted or self.process.poll() is not None:
+                raise BrowserError("disconnected", "The browser backend connection is not usable.")
+        finished = threading.Event()
+        outcome = {}
+        def write_frame():
+            try:
+                with self._write_lock:
+                    if self.closed or self.tainted or self.process.poll() is not None:
+                        raise OSError("Transport is no longer available")
+                    written = self.process.stdin.write(encoded)
+                    self.process.stdin.flush()
+                    if written != len(encoded):
+                        raise OSError("Incomplete frame write")
+            except (BrokenPipeError, OSError, ValueError):
+                outcome["failed"] = True
+            finally:
+                finished.set()
+        threading.Thread(target=write_frame, daemon=True, name="browser-mcp-writer").start()
+        if not finished.wait(self.timeout):
+            self.tainted = True
+            # Terminate only the owned helper process to release a blocked pipe;
+            # it is attached to Chrome and does not own the user's browser.
+            try:
+                self.process.terminate()
+            except OSError:
+                pass
+            raise BrowserError("timeout", "The backend stopped consuming input; its transport was stopped without restarting the browser.", ambiguous=True)
+        if outcome.get("failed"):
+            self.tainted = True
+            raise BrowserError("disconnected", "The browser backend connection closed during transmission.", ambiguous=True)
+
+    def notify(self, method, params=None):
+        self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
+
+    def request(self, method, params=None, *, mutation=False, timeout=None, preserve_connection_on_timeout=False):
+        if preserve_connection_on_timeout and (mutation or method != "workstation/connection_status" or params != {"start": False}):
+            raise BrowserError("invalid_request", "Only non-starting connection status reads may preserve a transport after a response timeout.")
+        waiter = queue.Queue(maxsize=1)
+        with self._lock:
+            self._serial += 1
+            request_id = self._serial
+            self._pending[request_id] = waiter
+        sent = False
+        try:
+            self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}})
+            sent = True
+            try:
+                reply = waiter.get(timeout=timeout or self.timeout)
+            except queue.Empty:
+                if not preserve_connection_on_timeout:
+                    self.tainted = True
+                raise BrowserError("timeout", "The backend response deadline expired; the connection requires reconciliation and reconnect.", ambiguous=mutation) from None
+            if reply is _EOF:
+                raise BrowserError("disconnected", "The backend exited before returning a result.", ambiguous=mutation)
+            if "error" in reply:
+                raise classify_failure(json.dumps(reply["error"]), mutation)
+            if "result" not in reply:
+                self.tainted = True
+                raise BrowserError("protocol_error", "The backend response did not include a result.", ambiguous=mutation)
+            return reply["result"]
+        except BrowserError as exc:
+            if sent and mutation and exc.code in ("disconnected", "protocol_error"):
+                exc.ambiguous = True
+            if not mutation:
+                exc.ambiguous = False
+            raise
+        finally:
+            with self._lock:
+                self._pending.pop(request_id, None)
+
+    def close(self):
+        self.closed = True
+        try:
+            self.process.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=3)
+        self._reader.join(timeout=1)
+        try:
+            self.process.stdout.close()
+        except (OSError, ValueError):
+            pass
+
+
+def snapshot_view(tree):
+    """Return bounded, value-redacted accessibility data from Google's structure."""
+    if not isinstance(tree, dict):
+        raise BrowserError("protocol_error", "The backend did not return a structured page snapshot.")
+    elements = []
+    lines = []
+    stack = [(tree, 0)]
+    seen = set()
+    while stack:
+        node, depth = stack.pop()
+        if not isinstance(node, dict) or depth > 100:
+            raise BrowserError("protocol_error", "The page snapshot is malformed or excessively deep.")
+        if len(elements) >= MAX_SNAPSHOT_NODES:
+            raise BrowserError("protocol_error", "The page snapshot exceeds the node limit.")
+        uid = node.get("id")
+        role = str(node.get("role", ""))[:100]
+        name = str(node.get("name", ""))[:4096]
+        if uid:
+            if not isinstance(uid, str) or uid in seen:
+                raise BrowserError("protocol_error", "The page snapshot has invalid or duplicate element identities.")
+            seen.add(uid)
+            # Field values are deliberately never included, even for text inputs.
+            # An explicitly authored label is preserved so the agent can locate it.
+            element = {"uid": uid, "role": role, "name": name}
+            for key in ("disabled", "checked", "selected", "expanded", "required"):
+                if key in node:
+                    element[key] = node[key]
+            elements.append(element)
+            lines.append("  " * depth + f"uid={uid} {role} {json.dumps(name, ensure_ascii=False)}")
+        children = node.get("children", [])
+        if not isinstance(children, list):
+            raise BrowserError("protocol_error", "The page snapshot has invalid children.")
+        stack.extend((child, depth + 1) for child in reversed(children))
+    return "\n".join(lines), elements
+
+
+class GoogleBackend:
+    def __init__(self, config=None):
+        self.config = dict(config or {})
+        self.root = Path(self.config.get("project_root", Path(__file__).resolve().parents[1])).resolve()
+        self.state_dir = Path(self.config.get("state_dir", self.root / "state")).resolve()
+        self.mode = self.config.get("mode", "test")
+        self._enrollment_digest = None
+        self._enrollment_path = None
+        self.browser_channel = "stable"
+        self.web_scope = "explicit_origins"
+        if self.mode == "test":
+            if self.config.get("web_scope", "explicit_origins") != "explicit_origins":
+                raise BrowserError("access_denied", "Isolated test mode cannot expand beyond fixture origins.")
+            self.allowed_origins = {_loopback_origin(u) for u in self.config.get("allowed_origins", [])}
+            self.allowed_file_roots = [Path(p).resolve() for p in self.config.get("allowed_file_roots", [self.root / "fixtures"])]
+        elif self.mode == "enrolled":
+            enrollment_path = self.config.get("enrollment_path")
+            if not isinstance(enrollment_path, str) or not Path(enrollment_path).is_absolute():
+                raise BrowserError("not_enrolled", "A reviewed, enabled enrollment receipt is required before live access.")
+            self._enrollment_path = Path(enrollment_path).resolve()
+            receipt, self._enrollment_digest = self._read_enrollment()
+            self.browser_channel = receipt["browser_channel"]
+            enrolled_scope = receipt.get("web_scope", "explicit_origins")
+            self.web_scope = self.config.get("web_scope", enrolled_scope)
+            if self.web_scope not in ("explicit_origins", "all_http_https") or \
+                    (enrolled_scope == "explicit_origins" and self.web_scope != "explicit_origins"):
+                raise BrowserError("access_denied", "Configuration cannot expand the reviewed web scope.")
+            enrolled_origins = {origin(u) for u in receipt["allowed_origins"]}
+            self.allowed_origins = {origin(u) for u in self.config.get("allowed_origins", receipt["allowed_origins"])}
+            enrolled_roots = [Path(p).resolve() for p in receipt["allowed_file_roots"]]
+            self.allowed_file_roots = [Path(p).resolve() for p in self.config.get("allowed_file_roots", enrolled_roots)]
+            if (enrolled_scope == "explicit_origins" and not self.allowed_origins.issubset(enrolled_origins)) or any(
+                    not any(p.is_relative_to(root) for root in enrolled_roots) for p in self.allowed_file_roots):
+                raise BrowserError("access_denied", "Configuration cannot expand the reviewed enrollment scope.")
+            if self.web_scope == "explicit_origins" and not self.allowed_origins:
+                raise BrowserError("not_enrolled", "An explicit-origin enrollment requires at least one origin.")
+        else:
+            raise BrowserError("not_enrolled", "Choose isolated test mode or explicitly reviewed enrolled mode.")
+        self.timeout = max(1.0, min(float(self.config.get("request_timeout", 30)), 120))
+        self.startup_timeout = max(1.0, min(float(self.config.get("startup_timeout", 30)), 120))
+        self.epoch = uuid.uuid4().hex
+        self._rpc = None
+        self._browser = None
+        self._browser_url = None
+        self._profile = None
+        self._lock = threading.RLock()
+        self._connection_state = "idle"
+        self._connection_attempt_count = 0
+
+    def _read_enrollment(self):
+        try:
+            if self._enrollment_path.stat().st_size > 16384:
+                raise ValueError()
+            raw = self._enrollment_path.read_bytes()
+            receipt = json.loads(raw)
+            if not isinstance(receipt, dict) or receipt.get("schema_version") != 1 or \
+                    receipt.get("enabled") is not True or receipt.get("user_reviewed") is not True or \
+                    receipt.get("mode") != "enrolled" or receipt.get("backend") != "chrome-devtools-mcp" or \
+                    receipt.get("backend_version") != "1.13.0" or receipt.get("browser_channel") not in ("stable", "beta", "dev", "canary"):
+                raise ValueError()
+            urls, roots = receipt.get("allowed_origins"), receipt.get("allowed_file_roots")
+            scope = receipt.get("web_scope", "explicit_origins")
+            if scope not in ("explicit_origins", "all_http_https") or not isinstance(urls, list) or \
+                    len(urls) > 64 or (scope == "explicit_origins" and not urls) or not all(isinstance(u, str) for u in urls) or \
+                    not isinstance(roots, list) or len(roots) > 64 or not all(isinstance(p, str) and Path(p).is_absolute() for p in roots):
+                raise ValueError()
+            for url in urls:
+                origin(url)
+                if urlsplit(url).path not in ("", "/") or urlsplit(url).query or urlsplit(url).fragment:
+                    raise ValueError()
+            return receipt, hashlib.sha256(raw).hexdigest()
+        except (OSError, ValueError, TypeError, BrowserError):
+            raise BrowserError("not_enrolled", "The enrollment receipt is missing, disabled, invalid, or not reviewed.") from None
+
+    def connection_status(self):
+        """Read-only status: never starts a process or attempts browser consent."""
+        enrollment = "isolated_test"
+        if self.mode == "enrolled":
+            try:
+                _, digest = self._read_enrollment()
+                enrollment = "reviewed" if digest == self._enrollment_digest else "changed_requires_reconnect"
+            except BrowserError:
+                enrollment = "not_enrolled"
+        connected = self._rpc is not None and not self._rpc.closed and not self._rpc.tainted and self._rpc.process.poll() is None
+        gate_fresh = False
+        if self.mode == "enrolled" and connected and self._connection_state != "reconnect_required":
+            try:
+                gate = self._rpc.request("workstation/connection_status", {"start": False},
+                                         timeout=min(self.timeout, 2), preserve_connection_on_timeout=True)
+                self._record_connection_gate(gate)
+                gate_fresh = True
+            except BrowserError:
+                # Status never starts/reconnects a helper and never retries.
+                # A late pure-status response is safe to discard by request ID.
+                pass
+        connected = self._rpc is not None and not self._rpc.closed and not self._rpc.tainted and self._rpc.process.poll() is None
+        browser_state = self._connection_state if self.mode == "enrolled" else "owned_test"
+        if self.mode == "enrolled" and self._rpc is not None and not connected:
+            browser_state = "reconnect_required"
+        return {"mode": self.mode, "web_scope": self.web_scope, "transport": "connected" if connected else ("not_started" if self._rpc is None else "disconnected"),
+                "browser_owned": self._browser is not None and self._browser.poll() is None,
+                "browser_connection": browser_state,
+                "connection_gate": {"state": {"awaiting_authorization": "pending", "reconnect_required": "failed"}.get(browser_state, browser_state),
+                                    "attempt_count": self._connection_attempt_count, "fresh": gate_fresh},
+                "enrollment": enrollment}
+
+    def _check_url(self, url):
+        destination = origin(url)
+        if self.web_scope != "all_http_https" and destination not in self.allowed_origins:
+            raise BrowserError("access_denied", "The destination is outside this controller's configured origins.")
+        return url
+
+    def _launch_browser(self):
+        if self.mode == "enrolled":
+            return
+        if self._browser is not None and self._browser.poll() is None:
+            return
+        chrome = Path(self.config.get("chrome_path", r"C:\Program Files\Google\Chrome\Application\chrome.exe"))
+        if not chrome.is_file():
+            raise BrowserError("backend_unavailable", "The configured Chrome executable is unavailable.")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self._profile = self.state_dir / ("owned-test-profile-" + uuid.uuid4().hex)
+        self._profile.mkdir()
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        command = [str(chrome), "--headless=new", "--no-first-run", "--no-default-browser-check",
+                   "--disable-background-networking", "--disable-component-update",
+                   "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
+                   f"--user-data-dir={self._profile}", "about:blank"]
+        self._browser = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, creationflags=flags)
+        deadline = time.monotonic() + self.startup_timeout
+        active_port = self._profile / "DevToolsActivePort"
+        while time.monotonic() < deadline:
+            if self._browser.poll() is not None:
+                raise BrowserError("backend_unavailable", "The owned test browser exited during startup.")
+            try:
+                port = int(active_port.read_text(encoding="utf-8").splitlines()[0])
+                if not 1 <= port <= 65535:
+                    raise ValueError()
+                self._browser_url = f"http://127.0.0.1:{port}"
+                return
+            except (OSError, ValueError, IndexError):
+                time.sleep(0.05)
+        self._close_owned_browser()
+        raise BrowserError("timeout", "The owned test browser did not expose its local connection before the startup deadline.")
+
+    def _command(self):
+        package = self.root / "node_modules" / "chrome-devtools-mcp"
+        try:
+            manifest = json.loads((package / "package.json").read_text(encoding="utf-8"))
+            if manifest.get("version") != "1.13.0":
+                raise ValueError()
+            entry = (package / manifest["bin"]["chrome-devtools-mcp"]).resolve()
+            if not entry.is_relative_to(package.resolve()) or not entry.is_file():
+                raise ValueError()
+        except (OSError, ValueError, KeyError, TypeError):
+            raise BrowserError("backend_unavailable", "Pinned Chrome DevTools MCP 1.13.0 is not installed correctly.") from None
+        node = self.config.get("node_path") or shutil.which("node")
+        if not node:
+            raise BrowserError("backend_unavailable", "Node.js is unavailable.")
+        adapter = self.root / "browser_workstation" / "backend-entry.mjs"
+        if not adapter.is_file():
+            raise BrowserError("backend_unavailable", "The pinned backend identity adapter is unavailable.")
+        connection = ["--auto-connect", f"--channel={self.browser_channel}"] if self.mode == "enrolled" else [f"--browser-url={self._browser_url}"]
+        command = [str(node), str(adapter), *connection,
+                   "--no-usage-statistics", "--no-performance-crux", "--page-id-routing",
+                   "--experimental-structured-content", "--no-javascript-evaluation", "--no-file-navigations"]
+        for file_root in [self.state_dir / "screenshots", *self.allowed_file_roots]:
+            command.append(f"--filesystem-root={file_root}")
+        # Browser-enforced allowlist protects redirects/subresources as well as
+        # our application-side destination checks. Empty enrollment allows no URL.
+        if self.web_scope == "all_http_https":
+            for scheme in ("http", "https", "ws", "wss"):
+                command.append(f"--allowed-url-pattern={scheme}://*:*/*")
+        else:
+            for allowed in sorted(self.allowed_origins):
+                command.append(f"--allowed-url-pattern={allowed}/*")
+            if not self.allowed_origins:
+                command.append("--allowed-url-pattern=http://127.0.0.1:1/*")
+        return command
+
+    def _start(self):
+        if self.mode == "enrolled":
+            _, digest = self._read_enrollment()
+            if digest != self._enrollment_digest:
+                raise BrowserError("not_enrolled", "The enrollment receipt changed; construct a new reviewed connection before continuing.")
+            if self._connection_state == "reconnect_required":
+                raise self._connection_required()
+        if self._rpc is not None:
+            if self._rpc.closed or self._rpc.tainted or self._rpc.process.poll() is not None:
+                if self.mode == "enrolled":
+                    self._connection_state = "reconnect_required"
+                    raise self._connection_required()
+                raise BrowserError("disconnected", "The backend needs an explicit reconnect after reconciling pending actions.")
+            return
+        self._launch_browser()
+        env = os.environ.copy()
+        env.pop("NODE_DEBUG", None)
+        env["CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS"] = "1"
+        env["CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS"] = "1"
+        self._rpc = StdioRPC(self._command(), env=env, cwd=str(self.root), timeout=self.timeout)
+        try:
+            info = self._rpc.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                    "clientInfo": {"name": "xyflow-browser-workstation", "version": "0.1.0"}}, timeout=self.startup_timeout)
+            if not isinstance(info, dict) or "protocolVersion" not in info:
+                raise BrowserError("protocol_error", "The backend initialization response is invalid.")
+            self._rpc.notify("notifications/initialized")
+        except Exception as error:
+            self._rpc.close()
+            self._rpc = None
+            if self.mode == "enrolled" and isinstance(error, BrowserError) and error.code in ("timeout", "disconnected"):
+                self._connection_state = "reconnect_required"
+                raise self._connection_required() from None
+            raise
+
+    def _connection_required(self, *, ambiguous=False):
+        if self._connection_state == "awaiting_authorization":
+            message = "Chrome's existing Allow request is still pending. Approve that request, then read again; this controller will reuse the same connection attempt."
+        else:
+            message = "The enrolled Chrome connection needs an explicit reconnect. No automatic reconnect or additional Allow request will be started."
+        return BrowserError("authentication_required", message, ambiguous=ambiguous)
+
+    def _ensure_browser_connection(self):
+        if self.mode != "enrolled":
+            return
+        if self._connection_state == "reconnect_required":
+            raise self._connection_required()
+        try:
+            result = self._rpc.request("workstation/connection_status", {"start": self._connection_state == "idle"})
+        except BrowserError:
+            self._connection_state = "reconnect_required"
+            raise self._connection_required() from None
+        self._record_connection_gate(result)
+        if self._connection_state == "idle":
+            self._connection_state = "reconnect_required"
+        if self._connection_state != "connected":
+            raise self._connection_required()
+
+    def _record_connection_gate(self, result):
+        state = result.get("state") if isinstance(result, dict) else None
+        count = result.get("attempt_count") if isinstance(result, dict) else None
+        if state not in ("idle", "pending", "connected", "failed") or type(count) is not int or count not in (0, 1) or \
+                (state == "idle" and count != 0) or (state != "idle" and count != 1):
+            self._connection_state = "reconnect_required"
+            raise self._connection_required()
+        self._connection_state = {"pending": "awaiting_authorization", "failed": "reconnect_required"}.get(state, state)
+        self._connection_attempt_count = count
+
+    def _browser_request(self, method, params, *, mutation=False):
+        self._start()
+        self._ensure_browser_connection()
+        try:
+            return self._rpc.request(method, params, mutation=mutation)
+        except BrowserError as error:
+            if self.mode == "enrolled" and error.code in ("timeout", "disconnected", "connection_unavailable"):
+                self._connection_state = "reconnect_required"
+                raise self._connection_required(ambiguous=error.ambiguous) from None
+            raise
+
+    def _tool(self, name, arguments, *, mutation=False):
+        result = self._browser_request("tools/call", {"name": name, "arguments": arguments}, mutation=mutation)
+        if not isinstance(result, dict):
+            raise BrowserError("protocol_error", "The backend tool result is invalid.", ambiguous=mutation)
+        if result.get("isError"):
+            text = "\n".join(str(c.get("text", "")) for c in result.get("content", []) if isinstance(c, dict))
+            error = classify_failure(text, mutation)
+            if error.code == "timeout":
+                raise BrowserError("operation_timeout", "The browser operation exceeded its deadline; inspect the page before deciding whether another action is needed.", ambiguous=error.ambiguous)
+            if self.mode == "enrolled" and error.code in ("disconnected", "connection_unavailable"):
+                self._connection_state = "reconnect_required"
+                raise self._connection_required(ambiguous=error.ambiguous)
+            raise error
+        structured = result.get("structuredContent", {})
+        if not isinstance(structured, dict):
+            raise BrowserError("protocol_error", "The backend returned invalid structured content.", ambiguous=mutation)
+        if isinstance(structured, dict) and structured.get("reconnected"):
+            self.epoch = uuid.uuid4().hex
+            raise BrowserError("session_changed", "The browser reconnected and page identities changed; obtain a new page observation.", ambiguous=mutation)
+        if isinstance(structured, dict) and structured.get("dialog"):
+            raise BrowserError("authentication_required", "A page dialog is open; no automatic dismissal is performed.", ambiguous=mutation)
+        return result
+
+    def list_pages(self):
+        with self._lock:
+            result = self._tool("list_pages", {})
+            pages = result.get("structuredContent", {}).get("pages")
+            if not isinstance(pages, list) or len(pages) > 1000:
+                raise BrowserError("protocol_error", "The browser page listing is invalid.")
+            output = []
+            for page in pages:
+                if not isinstance(page, dict) or type(page.get("id")) is not int or not isinstance(page.get("url"), str):
+                    raise BrowserError("protocol_error", "A browser page identity is invalid.")
+                # about:blank is surfaced for diagnostics but is never actionable.
+                output.append({"id": page["id"], "url": page["url"], "title": str(page.get("title", "")),
+                               "selected": bool(page.get("selected"))})
+            if self.mode == "enrolled":
+                filtered = []
+                for page in output:
+                    try:
+                        allowed = page["url"] == "about:blank" or (origin(page["url"]) in self.allowed_origins or self.web_scope == "all_http_https")
+                    except BrowserError:
+                        allowed = False
+                    if allowed:
+                        filtered.append(page)
+                output = filtered
+            return output
+
+    def _page(self, page_id):
+        if type(page_id) is not int or page_id < 0:
+            raise BrowserError("invalid_request", "A valid numeric page ID is required.")
+        matches = [p for p in self.list_pages() if p["id"] == page_id]
+        if len(matches) != 1:
+            raise BrowserError("page_missing", "The selected page is no longer available.")
+        self._check_url(matches[0]["url"])
+        return matches[0]
+
+    def new_page(self, url):
+        with self._lock:
+            self._check_url(url)
+            before = {p["id"] for p in self.list_pages()}
+            self._tool("new_page", {"url": url, "background": True, "timeout": int(self.timeout * 800)}, mutation=True)
+            try:
+                after = [p for p in self.list_pages() if p["id"] not in before]
+                if len(after) != 1:
+                    raise BrowserError("navigation_failed", "Could not uniquely verify the new page; do not repeat automatically.", ambiguous=True)
+                self._check_url(after[0]["url"])
+                return after[0]
+            except BrowserError as error:
+                raise BrowserError(error.code, error.message, ambiguous=True) from None
+
+    def _document_identity(self, page_id):
+        result = self._browser_request("workstation/document_identity", {"pageId": page_id})
+        if not isinstance(result, dict) or not result.get("ok"):
+            code = result.get("error", "identity_unavailable") if isinstance(result, dict) else "protocol_error"
+            if code == "session_changed":
+                self.epoch = uuid.uuid4().hex
+            raise BrowserError(code, "The exact page document identity could not be verified; obtain a fresh observation.")
+        identity = result.get("document_id")
+        target_identity = result.get("target_id")
+        if result.get("page_id") != page_id or not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity) or \
+                not isinstance(target_identity, str) or not re.fullmatch(r"[0-9a-f]{64}", target_identity):
+            raise BrowserError("protocol_error", "The backend document identity is invalid.")
+        self._check_url(result.get("url"))
+        frames = result.get("frames")
+        if not isinstance(frames, list) or not 0 < len(frames) <= MAX_SNAPSHOT_NODES:
+            raise BrowserError("protocol_error", "The document frame identity metadata is invalid.")
+        if self.mode == "enrolled":
+            for frame in frames:
+                try:
+                    frame_origin = origin(frame.get("security_origin"))
+                except (BrowserError, AttributeError):
+                    raise BrowserError("access_denied", "A frame has an unverified origin; live interaction is unavailable on this page.") from None
+                if self.web_scope != "all_http_https" and frame_origin not in self.allowed_origins:
+                    raise BrowserError("access_denied", "A frame origin is outside the reviewed enrollment scope.")
+        return result
+
+    def observe(self, page_id):
+        with self._lock:
+            observation_epoch = self.epoch
+            before = self._page(page_id)
+            first_identity = self._document_identity(page_id)
+            result = self._tool("take_snapshot", {"pageId": page_id, "verbose": False})
+            tree = result.get("structuredContent", {}).get("snapshot")
+            snapshot, elements = snapshot_view(tree)
+            last_identity = self._document_identity(page_id)
+            after = self._page(page_id)
+            if after["url"] != before["url"] or first_identity["document_id"] != last_identity["document_id"] or \
+                    any(item["url"] != after["url"] for item in (first_identity, last_identity)):
+                code = "stale_snapshot" if self.epoch == observation_epoch else "session_changed"
+                raise BrowserError(code, "The page navigated while observing; obtain another snapshot.")
+            return {"page_id": page_id, "url": after["url"], "title": after["title"],
+                    "snapshot": snapshot, "elements": elements, "epoch": self.epoch,
+                    "document_id": last_identity["document_id"], "target_id": last_identity["target_id"],
+                    "frames": last_identity.get("frames", [])}
+
+    def execute(self, operation, page_id, args):
+        with self._lock:
+            self._page(page_id)
+            params = {"pageId": page_id}
+            if operation == "navigate":
+                params.update(url=self._check_url(args.get("url")), type="url", handleBeforeUnload="dismiss",
+                              timeout=int(self.timeout * 800))
+                name = "navigate_page"
+            elif operation in ("click", "fill", "upload"):
+                uid = args.get("uid")
+                if not isinstance(uid, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", uid):
+                    raise BrowserError("invalid_request", "A fresh valid element identity is required.")
+                params["uid"] = uid
+                params["includeSnapshot"] = False
+                if operation == "fill":
+                    value = args.get("value")
+                    if not isinstance(value, str) or len(value) > 65536:
+                        raise BrowserError("invalid_request", "Field input must be a bounded string.")
+                    params["value"] = value
+                if operation == "upload":
+                    path = Path(args.get("file_path", "")).resolve()
+                    if not path.is_file() or not any(path.is_relative_to(root) for root in self.allowed_file_roots):
+                        raise BrowserError("access_denied", "The upload file is outside the configured file roots or is unavailable.")
+                    params["filePaths"] = [str(path)]
+                name = "upload_file" if operation == "upload" else operation
+            elif operation == "screenshot":
+                name = "take_screenshot"
+                screenshot_dir = self.state_dir / "screenshots"
+                screenshot_dir.mkdir(parents=True, exist_ok=True)
+                screenshot_path = screenshot_dir / (uuid.uuid4().hex + ".jpeg")
+                params.update(format="jpeg", quality=70, fullPage=False, filePath=str(screenshot_path))
+            else:
+                raise BrowserError("invalid_request", "Unsupported browser operation.")
+            result = self._tool(name, params, mutation=operation != "screenshot")
+            if operation == "navigate":
+                message = result.get("structuredContent", {}).get("message", "")
+                if "unable to navigate" in message.lower():
+                    raise BrowserError("navigation_failed", "The navigation did not complete; inspect the page before retrying.", ambiguous=True)
+            if operation == "screenshot":
+                if not screenshot_path.is_file() or not 0 < screenshot_path.stat().st_size <= 50 * 1024 * 1024:
+                    raise BrowserError("protocol_error", "The backend did not create a valid bounded screenshot artifact.")
+                with screenshot_path.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                return {"ok": True, "artifact_path": str(screenshot_path), "sha256": digest,
+                        "bytes": screenshot_path.stat().st_size, "mime_type": "image/jpeg",
+                        "page_id": page_id, "epoch": self.epoch}
+            # Never return backend echo text, which may contain filled values.
+            try:
+                current = self._page(page_id)
+            except BrowserError as error:
+                raise BrowserError(error.code, error.message, ambiguous=True) from None
+            return {"ok": True, "operation": operation, "page_id": page_id, "url": current["url"], "epoch": self.epoch,
+                    "verification": "backend_acknowledged; application outcome requires observation"}
+
+    def reconnect(self):
+        with self._lock:
+            old_epoch = self.epoch
+            browser_preserved = self._browser is not None and self._browser.poll() is None
+            if self._rpc:
+                self._rpc.close()
+                self._rpc = None
+            self._connection_state = "idle"
+            self._connection_attempt_count = 0
+            self.epoch = uuid.uuid4().hex
+            self._start()
+            return {"ok": True, "epoch": self.epoch, "previous_epoch": old_epoch,
+                    "owned_browser_preserved": browser_preserved, "mode": self.mode}
+
+    def _close_owned_browser(self):
+        if self._browser is not None:
+            if self._browser.poll() is None:
+                self._browser.terminate()
+                try:
+                    self._browser.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    self._browser.kill()
+                    self._browser.wait(timeout=3)
+            self._browser = None
+            self._browser_url = None
+
+    def close(self):
+        with self._lock:
+            try:
+                if self._rpc:
+                    self._rpc.close()
+                    self._rpc = None
+            finally:
+                self._close_owned_browser()

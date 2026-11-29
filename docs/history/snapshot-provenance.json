@@ -1,0 +1,10 @@
+[
+  {
+    "version": "0.1.0",
+    "original_release_date": "2026-11-22",
+    "source_archive": "xyflow-browser-0.1.0-named-20261122.zip",
+    "original_archive_sha256": "e39c06ca24e8cb1ea56ceb4c741e7533450b897d10d48d75247e4f2191766ea6",
+    "import_kind": "retrospective sanitized source snapshot",
+    "changes": "Coordinate AI clients with leases and durable action receipts"
+  }
+]

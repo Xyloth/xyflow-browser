@@ -1,0 +1,8 @@
+{
+  "mode": "test",
+  "state_dir": "state/test-broker",
+  "allowed_origins": [],
+  "allowed_file_roots": ["fixtures"],
+  "request_timeout": 30,
+  "startup_timeout": 30
+}

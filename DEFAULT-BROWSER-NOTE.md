@@ -1,0 +1,17 @@
+# XyFlow Browser — active global preference
+
+James authorized this preference on November 22, 2026. The installed local plugin is **XyFlow Browser**, MCP server ID `xyflow-browser`, tool namespace `mcp__xyflow_browser`. The implementation and plugin metadata identify James Dye as the author. Keep these stable internal IDs when referring to the renamed product.
+
+For authorized ordinary web UI work, use XyFlow Browser first when its tools are available. Start with `browser_status`, `browser_list_pages`, and a fresh `browser_observe`. Verify the intended URL and stable `target_id`; numeric page IDs alone are not identity. Acquire a lease before changing a page. Preserve the actor `client_id`, request ID, epoch, observation token, and lease. Verify the requested outcome rather than treating a successful click as completion. Appropriate purpose-built connectors/APIs remain available when they better fit the task.
+
+Use existing signed-in sessions. James has paused saved-password workflows: do not invoke saved-password autofill, password-manager suggestions, reveal/copy/export stored passwords, or trigger password-manager/Windows authentication prompts to complete a task. Do not log out existing sessions or remove saved passwords. If the task truly requires a new sign-in, explain that specific blocker and continue independent work; do not experiment with passwords or loop through login attempts. This instruction does not prohibit ordinary non-password form filling.
+
+Recover from ordinary stale observations and transport failures using fresh state and supported recovery. Do not reconnect merely because a page changed; same-transport document races can be reobserved. A timeout ends waiting, not input already dispatched. Preserve request IDs and inspect receipts and destination state before repeating anything consequential. After transport reconnect, discard old numeric page IDs, observations and leases; relist and match stable targets again.
+
+If an adapter exits, its replacement has a new random actor. Recover the departed actor explicitly with `--client-id` and `--recover-client` after the previous process exits before accessing its receipts. Do not give all instances one fixed actor or replace an uncertain action with a new request ID.
+
+For a pending Chrome Allow, keep one connection attempt pending and check status. James authorized the normal Allow action for this local controller when a supported desktop tool can observe and reach it. Do not assume consent, blindly click, suppress Chrome's controls, or evade an enforced denial. Existing-profile consent can recur after connection replacement; no permanent-consent guarantee has been established.
+
+Use a supported fallback for unavailable capabilities (for example verified downloads, JavaScript dialog handling, canvas/drag interactions, or unsupported frame types), while honoring the same authorization and the paused-password rule. An enforced access or policy stop is not a recoverable transport error. Live uploads require separately enrolled file roots; currently none are enrolled.
+
+If the plugin tools are absent, state that and try an available supported route. New Codex processes discover this registration; an existing conversation may need its tool catalog refreshed. Do not restart Chrome, Codex, Windows or the shared controller, or steal an active lease, merely to apply this preference. Shared recovery must preserve other instances' work.

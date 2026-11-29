@@ -1,0 +1,194 @@
+/**
+ * Additive adapter for chrome-devtools-mcp 1.13.0. Ordinary browser operations
+ * retain the upstream handlers and access checks. The one private RPC method
+ * reads an authoritative CDP frame/loader identity; no page JavaScript, generic
+ * CDP command, credential access, or dialog handling is exposed.
+ */
+import '../node_modules/chrome-devtools-mcp/out/Default/gen/src/utils/polyfill.js';
+import {createHash} from 'node:crypto';
+import {BrowserManager} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/BrowserManager.js';
+import {McpServer} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/index.js';
+import {McpContext} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/McpContext.js';
+import {ConfigParser} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/config/ConfigParser.js';
+import {StdioServerTransport, zod} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/third_party/index.js';
+import {VERSION} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/version.js';
+
+if (VERSION !== '1.13.0') throw new Error('Pinned backend version mismatch');
+const config = new ConfigParser(VERSION).parseConfig();
+if (!config.resolved.experimentalStructuredContent || config.resolved.usageStatistics ||
+    config.resolved.javascriptEvaluation || config.resolved.performanceCrux) {
+  throw new Error('Required bounded backend configuration is missing');
+}
+const browserManager = new BrowserManager(config);
+// BEGIN CONSENT_GATE
+class ConsentConnectionGate {
+  constructor(connect) {
+    this.connect = connect;
+    this.state = 'idle';
+    this.browser = undefined;
+    this.pending = undefined;
+    this.attemptCount = 0;
+  }
+  status(start = false) {
+    if (this.state === 'connected' && !this.browser?.connected) {
+      this.state = 'failed';
+    }
+    if (start && this.state === 'idle') {
+      this.state = 'pending';
+      this.attemptCount += 1;
+      // Exactly one live attempt, independent of any individual tool deadline.
+      // Its resolution is consumed even if the requesting client goes away.
+      this.pending = Promise.resolve().then(() => this.connect()).then(browser => {
+        this.browser = browser;
+        this.state = browser.connected ? 'connected' : 'failed';
+        browser.once('disconnected', () => { this.state = 'failed'; });
+      }, () => { this.state = 'failed'; });
+    }
+    return {state: this.state, attempt_count: this.attemptCount};
+  }
+  async requireConnected() {
+    if (this.status().state !== 'connected') {
+      throw new Error('Authentication required: explicit browser connection approval or reconnect is required; no automatic retry.');
+    }
+    return this.browser;
+  }
+}
+// END CONSENT_GATE
+const consentGate = config.resolved.autoConnect
+  ? new ConsentConnectionGate(browserManager.ensureBrowser.bind(browserManager)) : undefined;
+if (consentGate) {
+  // An ordinary tool cannot silently start a second native Allow request if
+  // the browser disconnects between the Python preflight and the tool call.
+  browserManager.ensureBrowser = () => consentGate.requireConnected();
+}
+// Pinned upstream does not export its server context. Capture only its normal
+// factory result during construction, without replacing any context behavior.
+let context;
+const originalCreate = McpContext.create;
+McpContext.create = function (...args) {
+  if (context) throw new Error('Unexpected second browser context');
+  context = originalCreate.apply(this, args);
+  return context;
+};
+let server;
+try {
+  server = await McpServer.from(config, {browserManager});
+} finally {
+  McpContext.create = originalCreate;
+}
+
+server.server.server.setRequestHandler('workstation/connection_status', {
+  params: zod.object({start: zod.boolean()}).strict(),
+  result: zod.object({state: zod.string(), attempt_count: zod.number().int().nonnegative()}).strict(),
+}, async params => consentGate ? consentGate.status(params.start) : {state: 'not_applicable', attempt_count: 0});
+
+server.server.server.setRequestHandler('workstation/document_identity', {
+  params: zod.object({pageId: zod.number().int().positive()}).strict(),
+  result: zod.object({ok: zod.boolean()}).passthrough(),
+}, async params => {
+  if (!params || Object.keys(params).length !== 1 ||
+      !Number.isSafeInteger(params.pageId) || params.pageId < 1) {
+    return {ok: false, error: 'invalid_request'};
+  }
+  try {
+    await context.ensureBrowser();
+    if (context.consumeReconnectNotice()) return {ok: false, error: 'session_changed'};
+    await context.createPagesSnapshot();
+    const page = context.getPageById(params.pageId);
+    await page.init({emulateFocus: false});
+    page.throwIfDialogOpen();
+    // A top-target Page.getFrameTree omits out-of-process iframe targets.
+    // Pinned Puppeteer exposes each frame's owning CDP client; read every unique
+    // client and prove exact coverage before treating a snapshot as complete.
+    const knownFrames = page.pptrPage.frames();
+    if (!knownFrames.length || knownFrames.length > 10000) throw new Error('Invalid frame coverage');
+    const known = new Map(knownFrames.map(frame => [frame._id, {
+      frame, client: frame.client, parentId: frame.parentFrame()?._id ?? null,
+    }]));
+    if (known.size !== knownFrames.length || knownFrames.some(frame => !frame._id || !frame.client?.send)) {
+      throw new Error('Invalid frame coverage');
+    }
+    const records = new Map();
+    const executionOrigins = new Map();
+    const visit = (tree, depth = 0) => {
+      if (depth > 100 || records.size >= 10000 ||
+          !tree?.frame?.id || !tree.frame.loaderId) throw new Error('Invalid frame tree');
+      const record = {frame_id: tree.frame.id, loader_id: tree.frame.loaderId,
+        parent_id: tree.frame.parentId ?? known.get(tree.frame.id)?.parentId ?? null,
+        url: tree.frame.url + (tree.frame.urlFragment ?? ''), document_origin: tree.frame.securityOrigin ?? null};
+      const previous = records.get(record.frame_id);
+      if (previous && JSON.stringify(previous) !== JSON.stringify(record)) throw new Error('Frame identity changed while reading');
+      records.set(record.frame_id, record);
+      for (const child of tree.childFrames ?? []) visit(child, depth + 1);
+    };
+    const clients = [...new Set(knownFrames.map(frame => frame.client))];
+    const readClient = async client => {
+      const session = await client.target().createCDPSession();
+      const origins = new Map();
+      session.on('Runtime.executionContextCreated', event => {
+        const description = event.context;
+        if (description.auxData?.isDefault && description.auxData?.frameId) {
+          origins.set(description.auxData.frameId, description.origin);
+        }
+      });
+      try {
+        // Runtime.enable reports existing context metadata. No expression is
+        // evaluated. Unlike Page.Frame.securityOrigin, this catches opaque
+        // sandbox contexts whose document URL still has an ordinary origin.
+        await session.send('Runtime.enable');
+        const tree = await session.send('Page.getFrameTree');
+        return {tree, origins};
+      } finally {
+        await session.detach().catch(() => {});
+      }
+    };
+    for (let offset = 0; offset < clients.length; offset += 8) {
+      const replies = await Promise.all(clients.slice(offset, offset + 8).map(readClient));
+      for (const {tree, origins} of replies) {
+        visit(tree.frameTree);
+        for (const [frameId, effectiveOrigin] of origins) {
+          if (executionOrigins.has(frameId) && executionOrigins.get(frameId) !== effectiveOrigin) {
+            throw new Error('Frame identity changed while reading origins');
+          }
+          executionOrigins.set(frameId, effectiveOrigin);
+        }
+      }
+    }
+    const afterFrames = page.pptrPage.frames();
+    if (afterFrames.length !== known.size || records.size !== known.size || afterFrames.some(frame =>
+      !known.has(frame._id) || known.get(frame._id).client !== frame.client ||
+      !records.has(frame._id) || records.get(frame._id).url !== frame.url() || !executionOrigins.has(frame._id))) {
+      throw new Error('Frame identity changed or coverage is incomplete');
+    }
+    for (const record of records.values()) record.security_origin = executionOrigins.get(record.frame_id);
+    const topFrame = records.get(page.pptrPage.mainFrame()._id);
+    if (!topFrame) throw new Error('Main frame identity is unavailable');
+    const frames = [...records.values()];
+    frames.sort((a, b) => a.frame_id.localeCompare(b.frame_id));
+    const documentId = createHash('sha256').update(JSON.stringify([page.targetId, frames])).digest('hex');
+    const targetId = createHash('sha256').update(page.targetId).digest('hex');
+    page.throwIfDialogOpen();
+    return {ok: true, page_id: params.pageId, document_id: documentId, target_id: targetId,
+            url: topFrame.url, frames, identity_source: 'cdp_all_frame_sessions_with_coverage_check'};
+  } catch (error) {
+    const message = String(error?.message ?? '').toLowerCase();
+    const code = message.includes('dialog') ? 'authentication_required' :
+      message.includes('frame identity changed') ? 'stale_snapshot' :
+      message.includes('page') && message.includes('not found') ? 'page_missing' : 'identity_unavailable';
+    return {ok: false, error: code};
+  }
+});
+
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  setTimeout(() => process.exit(0), 5000).unref();
+  await server.close();
+  process.exit(0);
+}
+process.stdin.on('end', () => { void shutdown(); });
+process.stdin.on('close', () => { void shutdown(); });
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => { void shutdown(); });
+process.on('unhandledRejection', () => { process.exit(1); });
+await server.connect(new StdioServerTransport());
