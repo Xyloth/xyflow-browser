@@ -1,16 +1,37 @@
-# From interrupted workflows to a browser coordination system
+# From "try again" to browser tasks that keep moving
 
-XyFlow began with a practical requirement from James Dye: when an AI has permission to complete a browser task, ordinary tool failures should not repeatedly push the work back to him.
+XyFlow began because James Dye was spending too much time getting AI agents back to work. An agent could have browser access, hit a popup or a URL-verification failure, and return without completing the task. James would ask it to try again. Sometimes that worked immediately. Sometimes the connection was broken enough that he had to disable and re-enable Chrome access in settings.
 
-The requirements came from using multiple AI instances for real work while away from the computer. A stale observation, changed page, stalled read, or connection prompt could interrupt the task. Sometimes a fresh observation was enough, but the operator had to suggest it. At other times retrying would have been the wrong move because the first click might already have succeeded.
+The cost was repeated interruptions, wasted model usage, and unfinished work. Being away from the PC made it worse: the person who wanted to delegate a task became the person responsible for repairing the agent's tools. The requirement was to keep authorized browser work moving through recoverable failures, with less intervention from James.
+
+Action receipts and safe retries became engineering requirements in service of that goal. They help an agent continue after a failure while accounting for input it may already have sent. This account follows the reliability problem through those technical decisions.
+
+## What changed in use
+
+On November 29, James estimated his earlier experience at roughly 60–70% of browser tasks working and described recent XyFlow use as working 100% of the time. This is his reported experience, not an instrumented success-rate comparison. No fixed task count or observation window was recorded, and the improvement has not been isolated to one change.
+
+Several implemented changes address the failures he described:
+
+| Repeated interruption | How XyFlow addresses it |
+|---|---|
+| Browser control stopped while Chrome itself was available | A Chrome DevTools MCP backend and shared coordinator provide a different control path, with explicit connection status. |
+| A connection request timed out while its Allow prompt was still pending | A consent gate retains one live connection attempt; ordinary calls do not silently start another approval attempt. |
+| A changed page or editor could no longer be read or verified | Fresh observations, document identity handling, and editor-frame fixes repair specific stale-state failures. |
+| A slow read led to a reconnect and another consent prompt | Recovery distinguishes pending reads from transport loss and keeps eligible in-flight work on its existing connection. |
+| The agent returned an error and left troubleshooting to James | Recovery tools and client instructions provide bounded next steps and require checking the actual task result. |
+| The same limitations kept resurfacing across agents | Capability discovery, a shared backlog, and regression tests preserve and distribute what each iteration learned. |
+
+These are documented mechanisms, not a measured allocation of the reliability gain. Popups were part of the original problem; XyFlow does not disable Windows authentication, and genuine Chrome consent can still recur.
+
+Representative implementation and regression evidence: the [connection consent gate and editor-frame proof](../browser_workstation/backend-entry.mjs), [bounded read recovery and post-action observations](../browser_workstation/core.py), [connection-attempt tests](../tests/test_backend_recovery_node.py), [read-recovery tests](../tests/test_core_recovery.py), and [editor verification tests](../tests/test_backend_editors.py).
 
 James owned the problem definition, workflow feedback, acceptance requirements, and release direction. Implementation, code review, test construction, and diagnosis were AI-assisted through Codex. This account describes that collaboration. It does not imply every line was handwritten by James or every design detail was selected before development began.
 
 The dates below come from preserved source releases and validation notes. They mark documented milestones, not a reconstructed minute-by-minute account of someone's thoughts. Git imports those snapshots retrospectively; [provenance explains the distinction](history/README.md).
 
-## November 22 — Make actions accountable
+## November 22 — Build a browser-control path agents can recover through
 
-**Requirement.** Multiple agents needed an existing Chrome session without treating every failed response as permission to abandon the task or repeat the previous input.
+**Requirement.** Agents needed to keep working in an existing Chrome session when ordinary browser control failed, instead of repeatedly returning the problem to James. Multiple agents also needed to share that session without interfering with one another.
 
 **Design.** One shared coordinator sits between MCP clients and Chrome DevTools MCP. Each adapter has a separate actor identity. A client acquires a short tab lease and presents an observation tied to the current document. The coordinator records the action before dispatch and retains its outcome in SQLite.
 

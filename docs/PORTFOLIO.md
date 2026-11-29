@@ -1,19 +1,27 @@
 # Project brief — XyFlow Browser
 
 **Creator and project owner:** James Dye  
-**Project:** Local browser automation and recovery for AI agents  
+**Project:** Reliable browser task execution with less human intervention\
 **Implementation:** Python, JavaScript/Node.js, SQLite, Windows named pipes, MCP, Chrome DevTools MCP  
 **Development:** AI-assisted implementation and review using OpenAI Codex
 
 ## The operating problem
 
-Agents performing ordinary browser work would stop after recoverable failures: stale observations, document changes, missing interactions, delayed reads, or connection prompts. Asking them to try again could recover some tasks, but blindly repeating a submission could duplicate work. Multiple agents sharing one browser made ownership and identity equally important.
+AI agents with working browser access repeatedly stopped at popups, URL-verification failures, timeouts, or broken Chrome connections. James had to tell them to try again, troubleshoot the connection, or disable and re-enable Chrome access in settings. Attempts consumed model usage without completing the requested work. This was especially disruptive when he was away from the PC and needed tasks to proceed without someone at the keyboard.
+
+The requirement was straightforward: recover from ordinary browser-control failures and finish the authorized task with less user intervention.
 
 ## The contribution
 
 James defined the workflow requirements, brought failures from actual use, set acceptance expectations, and directed successive releases. XyFlow grew into a shared MCP controller with 25 tools, per-client identities, tab leases, fresh-document checks, durable action receipts, bounded recovery, and a shared improvement backlog.
 
-The project uses an existing Chrome backend. Its contribution is the coordination and evidence layer around that backend: track what was requested, whether input was dispatched, which page/document was involved, and what must be checked before continuing.
+The system uses Chrome DevTools MCP as its browser backend and adds a shared connection, fresh page targeting, failure classification, and bounded recovery. It can refresh a changed page without replaying the click, distinguish delayed reads from disconnects, and guide clients through supported recovery. Durable action receipts and coordinated tab access make that persistence more dependable when outcomes are uncertain or multiple agents share Chrome.
+
+## Result in everyday use
+
+On November 29, 2026, James estimated that his earlier browser workflows worked roughly 60–70% of the time and reported 100% success in his recent XyFlow use. That is a user-reported estimate, not an instrumented comparison: there is no recorded denominator, fixed observation window, or evidence attributing the change to a single component. It captures the outcome that motivated the project: fewer interruptions and fewer tasks handed back unfinished.
+
+Controlled tests establish specific recovery behaviors separately. XyFlow does not remove Windows authentication or guarantee that Chrome will never request consent.
 
 ## One interview example
 
@@ -27,7 +35,7 @@ The private 0.4.0 release recorded 615 passing Python tests and 43 native fixtur
 
 ## Concise application description
 
-> Defined requirements and directed AI-assisted development of XyFlow Browser, a locally deployed MCP controller for multiple AI clients sharing Chrome. Built coordinated tab access, document-identity checks, durable action receipts, and bounded recovery to handle stale pages and uncertain actions without blindly repeating submissions. Drove iterative improvements from real workflow failures and documented regression, browser, and release-validation evidence.
+> Created XyFlow Browser to address a recurring failure in my AI-assisted work: agents would hit browser popups, URL-verification errors, or timeouts and return with the task unfinished. I defined the requirements and directed AI-assisted implementation of a local Chrome controller with shared connections, fresh page observations, and structured recovery. Iterations driven by everyday failures made my browser workflows substantially more reliable and reduced the need to supervise retries or repair connections manually. Published the source, development history, and reproducible validation, including 645 Python tests and 43 native-wrapper tests on two fresh Windows environments.
 
 ## What this does and does not establish
 

@@ -1,8 +1,8 @@
 # XyFlow Browser
 
-**Browser tools for AI agents that keep track of what actually happened.**
+**Keep AI browser tasks moving through connection failures, timeouts, and broken page observations.**
 
-XyFlow is a local Windows MCP controller for agents sharing Chrome. It coordinates access to tabs, binds input to fresh page observations, records actions before dispatch, and helps recover from failures without blindly repeating a submission.
+XyFlow grew out of a recurring problem: an AI could access the browser, encounter a popup or URL-verification error, and return without finishing the task. The user became the recovery system, repeatedly saying "try again" or manually repairing the Chrome connection. XyFlow provides a shared browser connection, fresh page observations, and structured recovery so agents have a supported path to continue ordinary work.
 
 Created by **James Dye**, with AI-assisted implementation and review using OpenAI Codex. Built around Google's [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp); XyFlow supplies the coordination, action journal, identity checks, recovery logic, and feedback loop. It does not implement a browser engine.
 
@@ -14,13 +14,15 @@ Created by **James Dye**, with AI-assisted implementation and review using OpenA
 
 ## The problem that shaped the project
 
-An agent clicks **Submit**. The page changes, but the observation times out. The agent reports failure. The user says to try again.
+James Dye relied on AI agents for ordinary web tasks, often while away from his PC. Browser access could work one moment and fail the next. Popups interrupted control. Agents reported that a URL timed out or could not be confirmed, then stopped. Some tasks resumed after another instruction to try again; others required disabling and re-enabling the Chrome connection in settings.
 
-The important question is whether the first submission already happened.
+That meant spending model usage and time on attempts that delivered no completed work, followed by more supervision just to get the same task moving again. **The goal was reliable task completion with less intervention.**
 
-XyFlow treats that uncertainty as state to preserve. A client keeps its original request ID, inspects the recorded action and the current page, and resolves the outcome before taking another consequential action. Similar checks protect against stale documents, reused tab numbers after reconnect, and two agents trying to change the same tab.
+XyFlow addresses several parts of that failure chain: it uses a direct Chrome DevTools MCP backend, refreshes observations after page changes, distinguishes slow reads from lost connections, and provides recovery guidance instead of leaving every error to the user. It preserves a pending connection attempt instead of starting another approval attempt, and avoids unnecessary reconnections that can trigger fresh Chrome consent prompts. Action receipts and tab ownership support that persistence: they let an agent investigate what happened before trying more input.
 
-The project grew through real workflow reports: missing keyboard interactions, tabs that intentionally close, editors that changed document identity, delayed reads that triggered unnecessary reconnects, and older clients that could not discover newly installed capabilities. Each became a reproduction, a contract change, and a regression test. [Read the sequence of decisions and corrections.](docs/DEVELOPMENT-STORY.md)
+**Reported result, November 29, 2026:** James estimates that browser work previously succeeded roughly 60–70% of the time and reports 100% success in his recent use of XyFlow. This is his experience, without a measured task count or controlled comparison; it is not a published success-rate benchmark. The improvement has not been isolated to one component. Chrome consent and Windows authentication remain distinct from the recoverable connection and observation failures addressed here.
+
+Actual workflow reports drove the iterations: missing keyboard interactions, tabs that intentionally close, editors that became unreadable, delayed reads that triggered reconnects, and older clients missing new capabilities. [Read the sequence of problems, decisions, and fixes.](docs/DEVELOPMENT-STORY.md)
 
 ## What it does
 
@@ -83,6 +85,6 @@ See [security and supported boundaries](SECURITY.md), [the tool catalog](TOOL-CA
 
 ## For reviewers
 
-Start with the [project brief](docs/PORTFOLIO.md), then follow one failure from the [development story](docs/DEVELOPMENT-STORY.md) into its implementation and tests. The central engineering question is simple: **what evidence makes the next action justified?**
+Start with the [project brief](docs/PORTFOLIO.md), then follow one failure from the [development story](docs/DEVELOPMENT-STORY.md) into its implementation and tests. The central product question is: **how can an agent recover and finish the task without making the user troubleshoot its tools?**
 
 Original project code is available under the [MIT License](LICENSE). Upstream components remain under their own licenses; see [third-party notices](THIRD-PARTY-NOTICES.md).

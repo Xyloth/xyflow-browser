@@ -1,6 +1,6 @@
 # Architecture
 
-XyFlow coordinates an existing browser backend. Its main responsibility is preserving identity, ownership, and action evidence across independent AI clients and unreliable responses.
+XyFlow is designed to keep AI browser tasks moving when page observations, connection state, or tool responses fail. It coordinates a Chrome DevTools MCP backend and preserves identity, ownership, and action evidence so independent clients can recover without repeatedly handing troubleshooting back to the user.
 
 ```mermaid
 flowchart TB
