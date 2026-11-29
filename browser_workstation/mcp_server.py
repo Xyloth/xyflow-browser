@@ -10,12 +10,20 @@ from typing import Annotated, Literal
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from .ipc import PipeClient
+from .backend import SUPPORTED_KEYS, validate_key
 
-PageId = Annotated[int, Field(ge=0)]
+PageId = Annotated[int, Field(ge=0, strict=True)]
 ShortId = Annotated[str, Field(min_length=1, max_length=128)]
+RequestId = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$",
+    description="Unique action ID: 1–128 ASCII letters, digits, underscore, dot, colon or hyphen. Preserve it for receipt lookup; never derive it from unsanitized page labels.")]
+LeaseTTL = Annotated[int, Field(ge=1, le=120, strict=True,
+    description="Lease duration in seconds, inclusive range 1–120. Renew the same lease before expiry.")]
+StableTargetId = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")]
+KeyChord = Annotated[str, Field(min_length=1, max_length=64, json_schema_extra={"enum": list(SUPPORTED_KEYS)},
+    description="One supported web-page key/chord. Focus the observed choice first; reobserve after each step. Browser/OS shortcuts and typed strings are not accepted."), AfterValidator(validate_key)]
 URL = Annotated[str, Field(min_length=1, max_length=8192)]
 
 
@@ -30,6 +38,15 @@ class Expectation(BaseModel):
     model_config = ConfigDict(extra="forbid")
     url: URL | None = None
     text: Annotated[str, Field(min_length=1, max_length=4000)] | None = None
+    tab_closed: Literal[True] | None = None
+
+    @model_validator(mode="after")
+    def closure_is_exclusive(self):
+        if self.tab_closed is not None and (self.url is not None or self.text is not None):
+            raise ValueError("tab_closed cannot be combined with url/text; verify the destination separately.")
+        if self.tab_closed is None and self.url is None and self.text is None:
+            raise ValueError("A postcondition requires url, text, or tab_closed=true.")
+        return self
 
 
 def create_server(client=None) -> FastMCP:
@@ -61,11 +78,24 @@ def create_server(client=None) -> FastMCP:
 
     @server.tool(annotations=read)
     def browser_observe(page_id: PageId, role: Annotated[str, Field(min_length=1,max_length=100)] | None = None,
-                        name_contains: Annotated[str, Field(min_length=1,max_length=1000)] | None = None) -> dict:
-        """Get a bounded fresh snapshot and token. Literal role/name filters narrow large pages."""
+                        name_contains: Annotated[str, Field(min_length=1,max_length=1000)] | None = None,
+                        output: Literal["both", "elements", "snapshot"] = "both",
+                        max_chars: Annotated[int, Field(ge=1, le=65536, strict=True)] = 65536,
+                        offset: Annotated[int, Field(ge=0, le=100000000, strict=True)] = 0,
+                        limit: Annotated[int, Field(ge=1, le=1000, strict=True)] = 200,
+                        subtree: Target | None = None,
+                        text_contains: Annotated[str, Field(min_length=1, max_length=1000)] | None = None,
+                        context_chars: Annotated[int, Field(ge=0, le=2000, strict=True)] = 200) -> dict:
+        """Read fresh page evidence and token. Use snapshot-only to avoid duplicate text; subtree selects one exact accessible region (e.g. role main). Offset counts characters for snapshot output and elements otherwise. Pagination is a fresh read, so check document identity between pages."""
         params = {"page_id":page_id}
         if role is not None: params['role'] = role
         if name_contains is not None: params['name_contains'] = name_contains
+        for key, value, default in (("output", output, "both"), ("max_chars", max_chars, 65536),
+                                    ("offset", offset, 0), ("limit", limit, 200),
+                                    ("context_chars", context_chars, 200)):
+            if value != default: params[key] = value
+        if subtree is not None: params["subtree"] = subtree.model_dump()
+        if text_contains is not None: params["text_contains"] = text_contains
         return connection.call("observe", params)
 
     @server.tool(annotations=read)
@@ -74,9 +104,15 @@ def create_server(client=None) -> FastMCP:
         return connection.call("receipt", {"request_id":request_id})
 
     @server.tool(annotations=control)
-    def browser_acquire(page_id: PageId, ttl: Annotated[int, Field(ge=1, le=120)] = 60) -> dict:
-        """Acquire exclusive mutation ownership for a page; another agent may own it."""
+    def browser_acquire(page_id: PageId, ttl: LeaseTTL = 60) -> dict:
+        """Acquire exclusive mutation ownership for 1–120 seconds; another agent may own it. Returns remaining expiry; use browser_renew before expiry."""
         return connection.call("acquire", {"page_id":page_id,"ttl":ttl})
+
+    @server.tool(annotations=control)
+    def browser_renew(page_id: PageId, lease_token: ShortId, expected_epoch: ShortId, ttl: LeaseTTL = 60) -> dict:
+        """Extend this actor's exact live lease by 1–120 seconds from now. Does not steal, revive an expired lease, or refresh observations."""
+        return connection.call("renew", {"page_id": page_id, "lease_token": lease_token,
+            "expected_epoch": expected_epoch, "ttl": ttl})
 
     @server.tool(annotations=control)
     def browser_release(page_id: PageId, lease_token: ShortId) -> dict:
@@ -84,7 +120,7 @@ def create_server(client=None) -> FastMCP:
         return connection.call("release", {"page_id":page_id,"lease_token":lease_token})
 
     @server.tool(annotations=web_write)
-    def browser_open_page(url: URL, expected_epoch: ShortId, request_id: ShortId) -> dict:
+    def browser_open_page(url: URL, expected_epoch: ShortId, request_id: RequestId) -> dict:
         """Open an authorized HTTP(S) page. Unique request_id prevents duplicate replay."""
         params={"url":url,"expected_epoch":expected_epoch,"request_id":request_id}
         return connection.call("open_page", params)
@@ -97,27 +133,40 @@ def create_server(client=None) -> FastMCP:
 
     @server.tool(annotations=web_write)
     def browser_navigate(page_id: PageId, url: URL, lease_token: ShortId, expected_epoch: ShortId,
-                         observation_token: ShortId, request_id: ShortId, expect: Expectation | None = None) -> dict:
+                         observation_token: ShortId, request_id: RequestId, expect: Expectation | None = None) -> dict:
         """Navigate an owned page after validating its current observation."""
         return mutation("navigate",page_id,lease_token,expected_epoch,observation_token,request_id,url=url,expect=expect)
 
     @server.tool(annotations=web_write)
     def browser_click(page_id: PageId, target: Target, lease_token: ShortId, expected_epoch: ShortId,
-                      observation_token: ShortId, request_id: ShortId, expect: Expectation | None = None) -> dict:
-        """Click one uniquely matching fresh role/name target. Unknown outcomes are not retried."""
+                      observation_token: ShortId, request_id: RequestId, expect: Expectation | None = None) -> dict:
+        """Click a unique fresh target. Declare expect.tab_closed=true when closure is intended. Navigation/closure evidence does not prove business success; unknown outcomes are never retried."""
         return mutation("click",page_id,lease_token,expected_epoch,observation_token,request_id,target=target.model_dump(),expect=expect)
+
+    @server.tool(annotations=web_write)
+    def browser_press_key(page_id: PageId, key: KeyChord, lease_token: ShortId, expected_epoch: ShortId,
+                          observation_token: ShortId, request_id: RequestId, expect: Expectation | None = None) -> dict:
+        """Send one supported key/chord to the current web-page focus under a fresh lease and observation. For accessible reorder: click the choice, Space, ArrowDown, Space; reobserve between steps and inspect the final order before submitting. No browser/OS or password-manager shortcuts."""
+        return mutation("press_key", page_id, lease_token, expected_epoch, observation_token, request_id, key=key, expect=expect)
+
+    @server.tool(annotations=web_write)
+    def browser_drag(page_id: PageId, source: Target, target: Target, lease_token: ShortId, expected_epoch: ShortId,
+                     observation_token: ShortId, request_id: RequestId, expect: Expectation | None = None) -> dict:
+        """Drag one uniquely matched fresh accessible source onto a uniquely matched target. Both are resolved from the same fresh document; verify resulting order/match before submitting."""
+        return mutation("drag", page_id, lease_token, expected_epoch, observation_token, request_id,
+                        source=source.model_dump(), target=target.model_dump(), expect=expect)
 
     @server.tool(annotations=web_write)
     def browser_fill(page_id: PageId, target: Target, value: Annotated[str, Field(max_length=65536)],
                      lease_token: ShortId, expected_epoch: ShortId, observation_token: ShortId,
-                     request_id: ShortId, expect: Expectation | None = None) -> dict:
+                     request_id: RequestId, expect: Expectation | None = None) -> dict:
         """Fill a unique authorized web field. Values are not retained in broker logs."""
         return mutation("fill",page_id,lease_token,expected_epoch,observation_token,request_id,target=target.model_dump(),value=value,expect=expect)
 
     @server.tool(annotations=web_write)
     def browser_upload(page_id: PageId, target: Target, file_path: Annotated[str, Field(min_length=1,max_length=32768)],
                        lease_token: ShortId, expected_epoch: ShortId, observation_token: ShortId,
-                       request_id: ShortId, expect: Expectation | None = None) -> dict:
+                       request_id: RequestId, expect: Expectation | None = None) -> dict:
         """Upload an explicitly authorized file within the broker's configured file roots."""
         return mutation("upload",page_id,lease_token,expected_epoch,observation_token,request_id,target=target.model_dump(),file_path=file_path,expect=expect)
 
@@ -131,10 +180,30 @@ def create_server(client=None) -> FastMCP:
                           page_id: PageId, expected_epoch: ShortId, observation_token: ShortId,
                           expect: Expectation | None = None) -> dict:
         """Record a reconciled outcome only after independently observing the destination; never replays it."""
+        if expect is not None and expect.tab_closed is not None:
+            raise ValueError("Use browser_reconcile_closed to prove tab closure; a live source observation cannot prove it.")
         params={"request_id":request_id,"observed_outcome":observed_outcome,
             "page_id":page_id,"expected_epoch":expected_epoch,"observation_token":observation_token}
         if expect is not None: params["expect"]=expect.model_dump(exclude_none=True)
         return connection.call("reconcile", params)
+
+    @server.tool(annotations=control)
+    def browser_reconcile_closed(request_id: ShortId, expected_epoch: ShortId, target_id: StableTargetId,
+                                 destination_page_id: PageId | None = None,
+                                 destination_observation_token: ShortId | None = None,
+                                 expect: Expectation | None = None) -> dict:
+        """Inspect an unknown action whose original stable target closed. Closure alone proves no submission/business result. Optional fresh destination observation and url/text postcondition verify only that destination state, never causation. Never replays the action."""
+        params = {"request_id": request_id, "expected_epoch": expected_epoch, "target_id": target_id}
+        destination_fields = (destination_page_id, destination_observation_token, expect)
+        if any(value is not None for value in destination_fields):
+            if any(value is None for value in destination_fields):
+                raise ValueError("Destination reconciliation requires page ID, fresh observation token and url/text expectation together.")
+            if expect.tab_closed is not None:
+                raise ValueError("Destination reconciliation requires url/text, not tab_closed.")
+            params.update(destination_page_id=destination_page_id,
+                          destination_observation_token=destination_observation_token,
+                          expect=expect.model_dump(exclude_none=True))
+        return connection.call("reconcile_closed", params)
 
     @server.tool(annotations=control)
     def browser_pause() -> dict:

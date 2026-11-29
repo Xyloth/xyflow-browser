@@ -65,7 +65,7 @@ def run():
         raise TimeoutError('Codex discovery deadline exceeded')
     try:
         initialize = request('initialize', {'clientInfo':{'name':'xyflow-browser-discovery-test',
-            'version':'0.1.0'}, 'capabilities':{'experimentalApi':True,'explicitGatewayOauth':True}})
+            'version':'0.2.0'}, 'capabilities':{'experimentalApi':True,'explicitGatewayOauth':True}})
         send({'jsonrpc':'2.0','method':'initialized','params':{}})
         result = request('mcpServerStatus/list', {'serverName':'xyflow-browser',
             'detail':'toolsAndAuthOnly','limit':10})
@@ -80,7 +80,12 @@ def run():
         report.update(tool_names=names, tool_count=len(names),
             tools_error_present=bool(server.get('toolsError')),
             runtime_status=server.get('runtimeStatus'), server_info=server.get('serverInfo'))
-        assert len(names) == 16 and 'browser_status' in names and 'browser_click' in names
+        assert len(names) == 20 and {'browser_status', 'browser_click', 'browser_press_key',
+                                  'browser_drag', 'browser_renew', 'browser_reconcile_closed'} <= set(names)
+        tool_schemas = {name: data.get('inputSchema', {}) for name, data in server.get('tools', {}).items()}
+        report['new_capability_tools_discovered'] = True
+        report['acquire_ttl_schema'] = tool_schemas.get('browser_acquire', {}).get('properties', {}).get('ttl')
+        report['click_request_id_schema'] = tool_schemas.get('browser_click', {}).get('properties', {}).get('request_id')
         assert not report['tools_error_present']
         report['success'] = True
     except Exception as exc:

@@ -221,7 +221,7 @@ class CoreAuditTests(unittest.TestCase):
         self.assertTrue(result['ok'])
         self.assertEqual(self.backend.reconnects, 1)
 
-    def test_post_action_reconnect_is_durably_unknown_not_stuck_inflight(self):
+    def test_post_action_disconnect_is_unknown_without_reconnecting(self):
         context = self.context()
         execute = self.backend.execute
         def action(*args):
@@ -232,7 +232,9 @@ class CoreAuditTests(unittest.TestCase):
         self.backend.execute = action
         result = self.click(context, expect={'text': 'Committed'})
         self.assertEqual(result['receipt']['state'], 'unknown')
-        self.assertEqual(result['error']['code'], 'STALE_EPOCH')
+        self.assertEqual(result['error']['code'], 'DISCONNECTED')
+        self.assertEqual(self.backend.reconnects, 0)
+        self.assertTrue(result['input_acknowledged'])
         self.assertEqual(len(self.backend.calls), 1)
 
     def test_explicit_negative_backend_ack_never_records_success(self):

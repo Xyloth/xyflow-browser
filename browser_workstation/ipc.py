@@ -20,8 +20,9 @@ MAX_FRAME = 256 * 1024
 PROTOCOL_VERSION = 1
 METHODS = frozenset({"status", "list_pages", "open_page", "observe", "acquire", "release",
                      "navigate", "click", "fill", "upload", "screenshot", "reconcile",
-                     "pause", "resume", "reconnect", "receipt"})
-MUTATIONS = frozenset({"open_page", "navigate", "click", "fill", "upload"})
+                     "pause", "resume", "reconnect", "receipt", "press_key", "drag",
+                     "renew", "reconcile_closed"})
+MUTATIONS = frozenset({"open_page", "navigate", "click", "fill", "upload", "press_key", "drag"})
 
 if os.name == "nt":
     import pywintypes

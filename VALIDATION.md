@@ -1,4 +1,58 @@
-# Browser controller adoption review — November 22, 2026
+# XyFlow Browser 0.2.0 capability review — November 26, 2026
+
+**Release status: installed, connected and verified.** The final pre-input failure-classification correction passed both ledger regressions and actual owned Chrome controls: impossible drag preparation emitted zero dragstart/mousedown events, returned a definite failure, and allowed a fresh keyboard action. Once input starts, errors remain uncertain. The running production fingerprint is `64f165e78ce5d565dd778c5e70c21a41f2bdec7a9b81b4529cdcad4a061a98e7`. Final live checks found an unpaused controller, zero active leases, all 12 original tabs preserved with temporary tabs closed, and the pre-existing unresolved action unchanged. See `evidence/installed-capabilities-20261126.json` and `evidence/RELEASE-0.2.0-20261126.json`.
+
+The user supplied six observed gaps from a completed coursework task. Development and acceptance used controlled local fixtures; the completed course workbook, its exam and the grade were not reopened or changed.
+
+| Requested improvement | Implemented behavior |
+| --- | --- |
+| Keyboard and reorder | `browser_press_key` sends one supported page key/chord; `browser_drag` resolves exact accessible source/target elements. Both retain leases, document/target fencing, request IDs and receipts. Controlled tests cover six-item keyboard ordering, three-zone matching, pointer drag and duplicate-action suppression. |
+| Expected tab closure | `expect: {"tab_closed": true}` verifies the original stable target disappeared from authoritative target inventory. `browser_reconcile_closed` can inspect an unknown receipt without a live source tab and can separately check fresh destination evidence. Unexpected closure remains an unknown business outcome. |
+| Navigation races | Acknowledged input and post-action observation failure are distinguished. Bounded fresh destination reads never replay the input or reconnect merely because a document changed. |
+| Lease ergonomics | `browser_acquire` and new `browser_renew` publish the inclusive 1–120-second range and return expiry information. Renewal requires the same actor's live lease and epoch; it does not revive expired observations. The earlier schema already emitted TTL bounds; this release improves descriptions and explicitly tests emitted schemas. |
+| Request ID ergonomics | New mutations publish and validate 1–128 ASCII letters/digits or `-_.:`. Historical receipt lookup remains compatible. Invalid IDs fail before dispatch. |
+| Compact observations | `output` selects snapshot, elements or both; `max_chars`, pagination, exact `subtree`, `text_contains` and `context_chars` bound returned content. Returned metadata identifies truncation and offsets; target checks still use fresh complete evidence. |
+
+The catalog now contains **20 tools**, adding **`browser_press_key`, `browser_drag`, `browser_renew`, and `browser_reconcile_closed`**. See `TOOL-CATALOG.md` for the exact contracts and supported key enum.
+
+## Final November 26 evidence
+
+| Validation | Final result and scope |
+| --- | --- |
+| Unit/protocol coverage | 387 unique tests passed: 380 standard tests plus seven opt-in real-Chrome tests. The standard discovery run reported 387 tests with seven skipped; the explicit backend audit included those seven and 14 overlapping tests. Includes fake backends and actual Windows IPC/process tests; these are not all browser tests. |
+| New capabilities, isolated Chrome | 54 checks passed through real MCP stdio, named pipes and owned headless Chrome. Explicit lost-response injection is labeled separately from actual browser actions. |
+| New capabilities, enrolled Chrome | 50 checks passed on new controlled local fixture tabs in the existing authorized connection. No coursework content was accessed. |
+| Existing isolated-browser regressions | 40 checks passed. |
+| Existing full-MCP regressions | 29 checks passed. |
+| Fresh installed Codex discovery | All 20 tools discovered, including the four additions, without restarting the existing Codex app or making a model call. |
+| Preservation during activation | The 12 original tab URL inventory entries remained present; all 1,862 pre-upgrade action receipts retained their existing column values. Only the controller was reloaded; Chrome and Codex were not restarted. |
+
+Release evidence files:
+
+- `evidence/capabilities-full-20261126-release.log` and `evidence/capabilities-owned-audit-20261126-release.log`.
+- `evidence/capabilities-owned-20261126-194648.json` and `evidence/capabilities-enrolled-20261126-194805.json`.
+- `evidence/isolated-browser-20261126-194913.json`, `evidence/mcp-owned-browser-20261126-194905.json`, and `evidence/codex-discovery-20261126-193927.json`.
+- `evidence/upgrade-baseline-20261126.json` and `evidence/journal-preservation-20261126.json`; the enrolled capability report includes the original-tab inventory assertion.
+
+The initial failed capability run remains preserved as `evidence/capabilities-owned-20261126-193339.json`; later success does not erase failure evidence. The initial 379-test pass and earlier live pass are also retained; they are superseded by the final 387-test release pass above. `evidence/guarded-input-preparation-owned-20261126.log` records the actual no-input negative test and keyboard positive control. The original source archive and the pre-upgrade SQLite backup remain preserved. Chrome and Codex were not restarted; the same existing controller task was reloaded twice, once for the capability build and once for the final correction. Normal observed Chrome Allow was approved each time under James's existing authorization.
+
+## Behavior and adoption boundaries
+
+Expected tab closure is a closure postcondition, not proof of a business result. A surviving destination's URL/text can be checked independently; that establishes its observed state, not that the uncertain click caused it. Unexpected closure never silently becomes success and no reconciliation replays an action. Review also found and corrected a path where ordinary live-page reconciliation could vacuously accept a closure-only expectation; adapter and core regression coverage reject that path.
+
+Keyboard support is a bounded page-key/chord set, not Windows input, browser hotkeys, arbitrary typing or password-manager access. Drag is between exact accessible targets, not arbitrary coordinates or a blanket promise about canvas/custom widgets. Guards preserve the upstream input handlers and their dialog/access checks. No browser control can make page changes by humans or unrelated automation atomic with input.
+
+Compact snapshot pagination is a fresh read each time. Compare stable target/document identities, `content_sha256` and offsets; do not assume a long reader remains unchanged between chunks. Snapshot-only text omits transient Chrome UIDs so they do not shift static page content between observations. Full observations, credentials and typed values are not added to the durable action journal.
+
+Existing chats can retain a 16-tool catalog even after the controller and new adapters expose 20. Refresh the current chat's catalog if supported or use a new conversation; do not restart Chrome, Codex or the shared controller solely for catalog refresh. Check running-source identity before claiming post-test source changes are active.
+
+Saved-password workflows remain paused. No new upload roots, credential access, security settings or external deployments are part of this update. The controller and tests make no model API calls; AI conversations using the tools still consume their normal allowance.
+
+---
+
+# Historical 0.1.0 adoption review — November 22, 2026
+
+The remainder records the November 22 build and its limits at that time. November 26 keyboard, drag and closed-target additions are described above; the older 16-tool counts and unsupported-keyboard/drag statements below are historical.
 
 Subsequent user-authorized activation: the product is now **XyFlow Browser** and the global preference is active. See `evidence/branding-and-default-activation.json` and `DEFAULT-BROWSER-NOTE.md`. The review below records the earlier audit boundary; its statement that the audit did not activate global instructions remains a historical statement, not current configuration.
 

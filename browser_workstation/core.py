@@ -10,6 +10,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import threading
@@ -30,7 +31,7 @@ _DENIED = {"ACCESS_DENIED", "POLICY_DENIED", "AUTH_REQUIRED", "AUTHENTICATION_RE
            "DENIED", "PERMISSION_DENIED", "SECURITY_STOP", "NOT_ENROLLED"}
 _RECOVERABLE = {"DISCONNECTED", "CONNECTION_CLOSED", "BACKEND_UNAVAILABLE", "TIMEOUT",
                 "STALE_ELEMENT", "STALE_SNAPSHOT", "TARGET_CLOSED", "TRANSPORT_ERROR", "SESSION_CHANGED"}
-_MUTATIONS = {"navigate", "click", "fill", "upload"}
+_MUTATIONS = {"navigate", "click", "fill", "upload", "press_key", "drag"}
 _BASE = {"page_id", "lease_token", "expected_epoch", "observation_token", "request_id", "expect"}
 _OBSERVATION_BYTES = 180 * 1024
 
@@ -73,6 +74,11 @@ class Controller:
             for column in ("target_id", "instance_id"):
                 if column not in columns:
                     self._db.execute(f"ALTER TABLE actions ADD COLUMN {column} TEXT")
+            for column, declaration in (("expected_close", "INTEGER NOT NULL DEFAULT 0"),
+                                        ("input_acknowledged", "INTEGER NOT NULL DEFAULT 0"),
+                                        ("verification_kind", "TEXT")):
+                if column not in columns:
+                    self._db.execute(f"ALTER TABLE actions ADD COLUMN {column} {declaration}")
             self._db.execute("UPDATE actions SET state='unknown', error_code='BROKER_RESTART', "
                              "updated=? WHERE state IN ('prepared','in_flight')", (time.time(),))
             self._paused = self._db.execute("SELECT value FROM settings WHERE key='paused'").fetchone()
@@ -199,11 +205,11 @@ class Controller:
                 self._prune()
                 return self._dispatch(method, params, client_id)
             except CoreError as exc:
-                return self._error(exc.code, exc.message, exc.retryable, exc.ambiguous)
+                return {**self._error(exc.code, exc.message, exc.retryable, exc.ambiguous), "dispatched": False}
             except BrowserError as exc:
                 code = self._backend_code(exc)
-                return self._error(code, "The browser operation did not complete. Inspect connection status.",
-                                   code in _RECOVERABLE, bool(getattr(exc, "ambiguous", False)))
+                return {**self._error(code, "The browser operation did not complete. Inspect connection status.",
+                                   code in _RECOVERABLE, bool(getattr(exc, "ambiguous", False))), "dispatched": False}
             except (ValueError, TypeError, KeyError, UnicodeError):
                 return self._error("INVALID_ARGUMENT", "The request could not be validated.")
             except Exception:
@@ -263,10 +269,17 @@ class Controller:
                 self._sync_epoch(force=True)
             return {"ok": True, "epoch": self._epoch, "reconnected": True}
         if method == "observe":
-            self._schema(p, {"page_id", "role", "name_contains"}, {"page_id"})
-            for name, limit in (("role", 100), ("name_contains", 1000)):
+            self._schema(p, {"page_id", "role", "name_contains", "output", "max_chars", "offset", "limit",
+                             "subtree", "text_contains", "context_chars"}, {"page_id"})
+            for name, limit in (("role", 100), ("name_contains", 1000), ("text_contains", 1000)):
                 if name in p and (not isinstance(p[name], str) or not 1 <= len(p[name]) <= limit):
                     raise CoreError("INVALID_ARGUMENT", "Observation filters must be nonempty bounded text.")
+            if p.get("output", "both") not in {"both", "elements", "snapshot"}:
+                raise CoreError("INVALID_ARGUMENT", "Observation output must be both, elements, or snapshot.")
+            for name, low, high in (("max_chars", 1, 65536), ("offset", 0, 100000000),
+                                    ("limit", 1, 1000), ("context_chars", 0, 2000)):
+                if name in p and (type(p[name]) is not int or not low <= p[name] <= high):
+                    raise CoreError("INVALID_ARGUMENT", f"{name} is outside its supported integer range.")
             page_id = self._page_id(p["page_id"])
             page = self._read(lambda: self.backend.observe(page_id), target_bound=True)
             token = secrets.token_urlsafe(24)
@@ -290,11 +303,32 @@ class Controller:
                 raise CoreError("LEASE_BUSY", "This page already has a live mutation lease.", retryable=True)
             if page_id not in {page.get("id", page.get("page_id")) for page in self._read(self.backend.list_pages, target_bound=True)}:
                 raise CoreError("PAGE_NOT_FOUND", "The requested page no longer exists.")
+            page_identity = self._read(lambda: self.backend.observe(page_id), target_bound=True)
+            if not page_identity.get("target_id"):
+                raise CoreError("PAGE_CHANGED", "The page has no verified stable target identity.")
             token = secrets.token_urlsafe(24)
             self._leases[page_id] = {"client": client, "token": token, "epoch": self._epoch,
-                                     "expires": self._clock() + ttl}
+                                     "expires": self._clock() + ttl, "target_id": page_identity["target_id"]}
             return {"ok": True, "page_id": page_id, "lease_token": token,
-                    "epoch": self._epoch, "expires_in": ttl}
+                    "epoch": self._epoch, "expires_in": ttl, "target_id": page_identity["target_id"]}
+        if method == "renew":
+            self._schema(p, {"page_id", "lease_token", "expected_epoch", "ttl"},
+                         {"page_id", "lease_token", "expected_epoch"})
+            self._active()
+            page_id = self._page_id(p["page_id"])
+            ttl = p.get("ttl", 60)
+            if type(ttl) is not int or not 1 <= ttl <= 120:
+                raise CoreError("INVALID_ARGUMENT", "Lease ttl must be an integer between 1 and 120 seconds.")
+            self._check_epoch(p)
+            self._check_lease(page_id, p, client)
+            identity = self._read(lambda: self.backend.observe(page_id), target_bound=True)
+            self._check_epoch(p)
+            self._check_lease(page_id, p, client)
+            if identity.get("target_id") != self._leases[page_id]["target_id"]:
+                raise CoreError("LEASE_TARGET_CHANGED", "The page number now refers to a different target; acquire a new lease.")
+            self._leases[page_id]["expires"] = self._clock() + ttl
+            return {"ok": True, "page_id": page_id, "lease_token": self._leases[page_id]["token"],
+                    "epoch": self._epoch, "expires_in": ttl, "renewed": True}
         if method == "release":
             self._schema(p, {"page_id", "lease_token"}, {"page_id", "lease_token"})
             page_id = self._page_id(p["page_id"])
@@ -309,6 +343,8 @@ class Controller:
             return {"ok": True, "receipt": self._receipt(row)}
         if method == "reconcile":
             return self._reconcile(p, client)
+        if method == "reconcile_closed":
+            return self._reconcile_closed(p, client)
         if method == "open_page":
             self._schema(p, {"url", "request_id", "expected_epoch"}, {"url", "request_id", "expected_epoch"})
             self._url(p["url"])
@@ -326,7 +362,7 @@ class Controller:
                     "result": self._read(lambda: self.backend.execute("screenshot", page_id, {}), target_bound=True)}
         if method in _MUTATIONS:
             extra = {"navigate": {"url"}, "click": {"target"}, "fill": {"target", "value"},
-                     "upload": {"target", "file_path"}}[method]
+                     "upload": {"target", "file_path"}, "press_key": {"key"}, "drag": {"source", "target"}}[method]
             self._schema(p, _BASE | extra, (_BASE - {"expect"}) | extra)
             page_id = self._page_id(p["page_id"])
             if method == "navigate":
@@ -337,6 +373,12 @@ class Controller:
             elif method == "upload":
                 if not isinstance(p["file_path"], str) or not Path(p["file_path"]).is_absolute():
                     raise CoreError("INVALID_ARGUMENT", "Upload requires an explicit absolute file path.")
+            elif method == "press_key":
+                from .backend import validate_key
+                try:
+                    validate_key(p["key"])
+                except BrowserError:
+                    raise CoreError("INVALID_ARGUMENT", "Unsupported web key or chord; use the published canonical key set.") from None
             self._validate_expect(p.get("expect"))
             replay = self._existing(method, p, client)
             if replay is not None:
@@ -351,18 +393,33 @@ class Controller:
             self._check_epoch(p)
             self._check_lease(page_id, p, client)
             self._check_observation(page_id, p, client)
+            if fresh.get("target_id") != self._leases[page_id].get("target_id"):
+                raise CoreError("LEASE_TARGET_CHANGED", "The lease belongs to a different stable browser target.")
             if (fresh.get("url") != observation["url"] or fresh.get("document_id") != observation.get("document_id")
                     or fresh.get("target_id") != observation.get("target_id")):
                 self._invalidate_page(page_id)
                 raise CoreError("PAGE_CHANGED", "The page navigated after observation; observe it again.", retryable=True)
             self._check_unresolved(page_id, fresh.get("target_id"))
-            args = {"url": p["url"]} if method == "navigate" else {"uid": self._resolve(fresh, p["target"])}
+            if method == "navigate":
+                args = {"url": p["url"]}
+            elif method == "press_key":
+                args = {"key": p["key"]}
+            elif method == "drag":
+                args = {"from_uid": self._resolve(fresh, p["source"]), "to_uid": self._resolve(fresh, p["target"])}
+                if args["from_uid"] == args["to_uid"]:
+                    raise CoreError("INVALID_ARGUMENT", "Drag source and destination must be different elements.")
+            else:
+                args = {"uid": self._resolve(fresh, p["target"])}
+            if method in {"press_key", "drag"} or (p.get("expect") or {}).get("tab_closed"):
+                args.update(expected_target_id=fresh.get("target_id"), expected_document_id=fresh.get("document_id"))
+            if (p.get("expect") or {}).get("tab_closed"):
+                args["expect_tab_closed"] = True
             if method == "fill":
                 args["value"] = p["value"]
             if method == "upload":
                 args["file_path"] = p["file_path"]
             return self._mutate(method, p, client, lambda: self.backend.execute(method, page_id, args),
-                                target_id=fresh.get("target_id"))
+                                target_id=fresh.get("target_id"), before=fresh)
         raise CoreError("UNKNOWN_METHOD", "The requested controller method is not supported.")
 
     def _read(self, fn, *, target_bound=False):
@@ -402,51 +459,121 @@ class Controller:
 
     @staticmethod
     def _bounded_observation(page, filters):
-        """Bound UTF-8 wire output without truncating any returned element name.
+        """Produce bounded display-only excerpts, retaining full identity fencing.
 
-        Filters change only the visible excerpt. The observation token retains
-        the complete document identity, and preflight resolves against the full
-        fresh element set, so filtering cannot hide an ambiguous target.
+        Snapshot pagination counts Unicode characters; element pagination counts
+        complete elements. Exact names are never partially returned as targets.
+        No excerpt or token replaces full fresh preflight target resolution.
         """
+        def encoded(value):
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
         def size(value):
-            return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            return len(encoded(value).encode("utf-8"))
         def bounded_text(value, budget):
-            if not isinstance(value, str):
-                return ""
-            return value.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+            return value.encode("utf-8")[:budget].decode("utf-8", errors="ignore") if isinstance(value, str) else ""
+        def line(element):
+            depth = element.get("depth", 0)
+            depth = depth if type(depth) is int and 0 <= depth <= 100 else 0
+            return f'{"  " * depth}uid={element.get("uid", "")} {element.get("role", "")} {json.dumps(element.get("name", ""), ensure_ascii=False)}'
+
+        mode = filters.get("output", "both")
+        max_chars = filters.get("max_chars", 65536)
+        offset, count = filters.get("offset", 0), filters.get("limit", 200)
+        elements = page.get("elements", [])
+        selected = elements
+        subtree = filters.get("subtree")
+        if subtree is not None:
+            root_uid = Controller._resolve(page, subtree)
+            included = {root_uid}
+            # Parent links, not indentation in arbitrary page text, define scope.
+            for _ in range(min(len(elements), 101)):
+                added = {element.get("uid") for element in elements if element.get("parent_uid") in included}
+                if added <= included:
+                    break
+                included.update(added)
+            selected = [element for element in elements if element.get("uid") in included]
         role = filters.get("role")
-        text = filters.get("name_contains", "").casefold()
-        matched = [element for element in page.get("elements", [])
-                   if (role is None or element.get("role") == role)
-                   and text in str(element.get("name", "")).casefold()]
+        name = filters.get("name_contains", "").casefold()
+        matched = [element for element in selected if (role is None or element.get("role") == role)
+                   and name in str(element.get("name", "")).casefold()]
+        filtered = bool(role is not None or name or subtree is not None or filters.get("text_contains"))
+        raw = page.get("snapshot", "") if not (role is not None or name or subtree is not None) else "\n".join(map(line, matched))
+        raw = raw if isinstance(raw, str) else ""
+        if mode == "snapshot":
+            # Upstream element IDs may change on every snapshot. Remove only
+            # generated line prefixes so offsets describe stable readable text.
+            raw = re.sub(r"(?m)^(\s*)uid=[A-Za-z0-9_.:-]+\s+", r"\1", raw)
+        source_kind = "full" if not (role is not None or name or subtree is not None) else "selected_subtree" if subtree else "selected_elements"
+        text_match_count = None
+        if filters.get("text_contains"):
+            needle = filters["text_contains"]
+            context = filters.get("context_chars", 200)
+            spans = []
+            text_match_count = 0
+            for match in re.finditer(re.escape(needle), raw, re.IGNORECASE):
+                text_match_count += 1
+                start, end = max(0, match.start() - context), min(len(raw), match.end() + context)
+                if spans and start <= spans[-1][1]:
+                    spans[-1] = (spans[-1][0], max(spans[-1][1], end))
+                else:
+                    spans.append((start, end))
+            raw = "\n…\n".join(raw[start:end] for start, end in spans)
+            source_kind = "text_context"
+            matched = [element for element in matched if re.search(re.escape(needle), str(element.get("name", "")), re.IGNORECASE)]
         result = {key: page.get(key) for key in ("page_id", "epoch", "document_id", "target_id")}
         result.update(url=bounded_text(page.get("url"), 32768), title=bounded_text(page.get("title"), 4096),
-                      elements=[], snapshot="", matched_count=len(matched), returned_count=0,
-                      filtered=bool(role is not None or text), truncated=False,
-                      snapshot_source="selected_elements", frame_count=len(page.get("frames", [])))
+                      output=mode, matched_count=len(matched), returned_count=0, filtered=filtered,
+                      truncated=False, snapshot_source=source_kind, frame_count=len(page.get("frames", [])),
+                      offset=offset, offset_unit="characters" if mode == "snapshot" else "elements", next_offset=None)
+        if text_match_count is not None:
+            result["text_match_count"] = text_match_count
         metadata_truncated = result["url"] != page.get("url", "") or result["title"] != page.get("title", "")
-        used = size(result)
-        lines = []
-        # Reserve bytes for counters and the enclosing controller/IPC envelope.
-        limit = _OBSERVATION_BYTES - 2048
-        for element in matched:
-            line = f'uid={element.get("uid", "")} {element.get("role", "")} {json.dumps(element.get("name", ""), ensure_ascii=False)}'
-            cost = size(element) + 1 + size(line) - 2 + (2 if lines else 0)
-            if used + cost > limit:
+        wire_limit = _OBSERVATION_BYTES - 4096
+        if mode == "snapshot":
+            result["total_chars"] = len(raw)
+            result["content_sha256"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            result["snapshot_schema"] = "role_name_no_transient_uid_v1"
+            excerpt = raw[offset:offset + max_chars]
+            # UTF-8 wire budget may be tighter than a requested character budget.
+            while size({**result, "snapshot": excerpt}) > wire_limit and excerpt:
+                excerpt = excerpt[:max(0, len(excerpt) - max(1, len(excerpt) // 8))]
+            result["snapshot"] = excerpt
+            result["returned_chars"] = len(excerpt)
+            result["next_offset"] = offset + len(excerpt) if excerpt and offset + len(excerpt) < len(raw) else None
+            result["truncated"] = metadata_truncated or offset > 0 or offset + len(excerpt) < len(raw)
+            return result
+        result["elements"] = []
+        if mode == "both":
+            result["snapshot"] = ""
+        used_chars, lines = 0, []
+        for element in matched[offset:offset + count]:
+            element_chars = len(encoded(element))
+            candidate_lines = lines + [line(element)]
+            snapshot = "\n".join(candidate_lines)
+            candidate = {**result, "elements": result["elements"] + [element]}
+            if mode == "both":
+                candidate["snapshot"] = snapshot
+            content_chars = used_chars + element_chars + (len(snapshot) if mode == "both" else 0)
+            if content_chars > max_chars or size(candidate) > wire_limit:
                 break
             result["elements"].append(element)
-            lines.append(line)
-            used += cost
-        result["snapshot"] = "\n".join(lines)
-        result["returned_count"] = len(lines)
-        result["truncated"] = metadata_truncated or len(lines) < len(matched)
-        if not result["filtered"]:
-            original = page.get("snapshot", "")
-            candidate = {**result, "snapshot": original, "snapshot_source": "full"}
-            if isinstance(original, str) and size(candidate) <= limit:
-                result = candidate
-            else:
-                result["truncated"] = True
+            lines = candidate_lines
+            used_chars += element_chars
+        result["returned_count"] = len(result["elements"])
+        end = offset + result["returned_count"]
+        result["next_offset"] = end if result["returned_count"] and end < len(matched) else None
+        result["truncated"] = metadata_truncated or offset > 0 or end < len(matched)
+        if mode == "both":
+            result["snapshot"] = "\n".join(lines)
+            result["snapshot_source"] = "selected_elements"
+            # Preserve the familiar complete snapshot only when this page of
+            # elements is complete and the combined budgets genuinely permit it.
+            if offset == 0 and end == len(matched):
+                candidate = {**result, "snapshot": raw, "snapshot_source": source_kind}
+                if used_chars + len(raw) <= max_chars and size(candidate) <= wire_limit:
+                    result = candidate
+        if result["returned_count"] == 0 and offset < len(matched):
+            result["element_exceeds_budget"] = True
         return result
 
     def _active(self):
@@ -506,6 +633,8 @@ class Controller:
         request_id = self._identifier(p.get("request_id"), "request_id")
         row = self._db.execute("SELECT * FROM actions WHERE request_id=?", (request_id,)).fetchone()
         if row is None:
+            if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id):
+                raise CoreError("INVALID_ARGUMENT", "New request IDs must match [A-Za-z0-9_.:-]{1,128}.")
             return None
         if row["client_id"] != client:
             raise CoreError("REQUEST_OWNER_MISMATCH", "The request identifier belongs to another client.")
@@ -527,17 +656,64 @@ class Controller:
     def _validate_expect(expect):
         if expect is None:
             return
-        if not isinstance(expect, dict) or not expect or set(expect) - {"url", "text"}:
-            raise CoreError("INVALID_ARGUMENT", "Postcondition supports url and/or text.")
+        if not isinstance(expect, dict) or not expect or set(expect) - {"url", "text", "tab_closed"}:
+            raise CoreError("INVALID_ARGUMENT", "Postcondition supports url/text or tab_closed:true.")
+        if "tab_closed" in expect:
+            if expect != {"tab_closed": True} or type(expect["tab_closed"]) is not bool:
+                raise CoreError("INVALID_ARGUMENT", "tab_closed:true must be the sole postcondition.")
+            return
         if any(not isinstance(v, str) or not v or len(v) > 8192 for v in expect.values()):
             raise CoreError("INVALID_ARGUMENT", "Postcondition values must be nonempty bounded text.")
 
-    def _mutate(self, method, p, client, action, *, target_id=None):
+    def _after_action(self, page_id, target_id, initial_epoch):
+        """Retry observations only, never the action or browser connection."""
+        for attempt in range(3):
+            try:
+                page = self.backend.observe(page_id)
+                self._sync_epoch()
+                if self._epoch != initial_epoch:
+                    raise CoreError("STALE_EPOCH", "The transport changed after input. Relist targets; do not repeat input.", ambiguous=True)
+                if not target_id or page.get("target_id") != target_id:
+                    raise BrowserError("protocol_error", "The action destination identity could not be verified.", ambiguous=True)
+                return page
+            except BrowserError as error:
+                self._sync_epoch()
+                if self._epoch != initial_epoch:
+                    raise CoreError("STALE_EPOCH", "The transport changed after input. Relist targets; do not repeat input.", ambiguous=True) from None
+                if attempt == 2 or self._backend_code(error) not in {"STALE_SNAPSHOT", "STALE_ELEMENT", "SESSION_CHANGED"}:
+                    raise
+        raise CoreError("POST_ACTION_OBSERVATION_UNAVAILABLE", "A stable destination observation is unavailable.", ambiguous=True)
+
+    def _closed_evidence(self, target_id, initial_epoch):
+        if not isinstance(target_id, str) or not re.fullmatch(r"[0-9a-f]{64}", target_id):
+            raise CoreError("RECONCILIATION_IDENTITY_UNPROVEN", "The original stable target identity is unavailable.", ambiguous=True)
+        if not hasattr(self.backend, "target_status"):
+            raise CoreError("UNSUPPORTED", "This backend cannot independently verify a closed target.", ambiguous=True)
+        evidence = self.backend.target_status(target_id)
+        self._sync_epoch()
+        if self._epoch != initial_epoch:
+            raise CoreError("STALE_EPOCH", "The connection changed while checking target closure.", ambiguous=True)
+        if (not isinstance(evidence, dict) or evidence.get("target_id") != target_id or evidence.get("inventory_complete") is not True
+                or type(evidence.get("closed")) is not bool or evidence.get("epoch") != self._backend_epoch):
+            raise CoreError("RECONCILIATION_IDENTITY_UNPROVEN", "Authoritative target closure evidence is unavailable.", ambiguous=True)
+        if not evidence["closed"]:
+            raise CoreError("TARGET_STILL_OPEN", "The original target is still open; closure is not verified.", ambiguous=True)
+        return evidence
+
+    @staticmethod
+    def _condition_matches(page, expect):
+        return ("url" not in expect or page.get("url") == expect["url"]) and \
+               ("text" not in expect or expect["text"] in page.get("snapshot", ""))
+
+    def _mutate(self, method, p, client, action, *, target_id=None, before=None):
         request_id = p["request_id"]
         fingerprint = self._fingerprint(method, p)
         now = time.time()
-        self._journal_write("INSERT INTO actions(request_id,client_id,operation,page_id,state,created,updated,target_id,instance_id) VALUES(?,?,?,?,?,?,?,?,?)",
-                            (request_id, client, method, p.get("page_id"), "prepared", now, now, target_id, self._instance_id))
+        expected = p.get("expect") or {}
+        expected_close = expected.get("tab_closed") is True
+        initial_epoch = self._epoch
+        self._journal_write("INSERT INTO actions(request_id,client_id,operation,page_id,state,created,updated,target_id,instance_id,expected_close) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (request_id, client, method, p.get("page_id"), "prepared", now, now, target_id, self._instance_id, int(expected_close)))
         self._fingerprints[request_id] = fingerprint
         while len(self._fingerprints) > self._fingerprint_capacity:
             self._fingerprints.pop(next(iter(self._fingerprints)))
@@ -545,40 +721,83 @@ class Controller:
                             (time.time(), request_id))
         result = None
         execution_returned = False
+        input_acknowledged = False
+        after = None
         try:
-            result = action()
-            execution_returned = True
+            try:
+                result = action()
+                execution_returned = True
+            except BrowserError as error:
+                input_acknowledged = bool(getattr(error, "input_acknowledged", False))
+                if input_acknowledged:
+                    self._journal_write("UPDATE actions SET input_acknowledged=1 WHERE request_id=?", (request_id,), ambiguous=True)
+                # A declared closure can be verified even when the last browser
+                # response was lost. A denial/transport change is never recast.
+                if expected_close and self._backend_code(error) in {"PAGE_MISSING", "TARGET_CLOSED", "STALE_SNAPSHOT"} and (input_acknowledged or error.ambiguous):
+                    evidence = self._closed_evidence(target_id, initial_epoch)
+                    result = {"ok": True, "tab_closed": True, "target_id": target_id,
+                              "input_acknowledged": input_acknowledged, "closure_evidence": evidence}
+                    execution_returned = True
+                elif input_acknowledged and self._backend_code(error) in {"STALE_SNAPSHOT", "STALE_ELEMENT"}:
+                    result = {"ok": True, "input_acknowledged": True}
+                    execution_returned = True
+                else:
+                    raise
             if (not isinstance(result, dict) or ('ok' in result and result['ok'] is not True)
                     or ('completed' in result and result['completed'] is not True)):
                 raise BrowserError("protocol_error", "The backend returned an invalid mutation receipt.", ambiguous=True)
+            input_acknowledged = result.get("input_acknowledged", True) is True
+            self._journal_write("UPDATE actions SET input_acknowledged=? WHERE request_id=?", (int(input_acknowledged), request_id), ambiguous=True)
             self._sync_epoch()
+            if self._epoch != initial_epoch:
+                raise CoreError("STALE_EPOCH", "The connection changed after input. Relist targets; do not repeat input.", ambiguous=True)
             verified = False
-            expect = p.get("expect")
-            if expect:
-                after = self._read(lambda: self.backend.observe(p["page_id"]), target_bound=True)
-                if not target_id or after.get("target_id") != target_id:
-                    raise BrowserError("protocol_error", "The action destination identity could not be verified.", ambiguous=True)
-                verified = ("url" not in expect or after.get("url") == expect["url"])
-                verified = verified and ("text" not in expect or expect["text"] in after.get("snapshot", ""))
+            verification = "tool_returned_only"
+            response = {"dispatched": True, "input_acknowledged": input_acknowledged, "automatic_replay_allowed": False}
+            if expected_close:
+                evidence = self._closed_evidence(target_id, initial_epoch)
+                verified = True
+                verification = "expected_tab_closed"
+                response.update(tab_closed=True, closure_evidence=evidence, business_outcome="not_inferred_from_tab_close")
+            elif p.get("page_id") is not None:
+                try:
+                    after = self._after_action(p["page_id"], target_id, initial_epoch)
+                except (BrowserError, CoreError) as observation_error:
+                    code = self._backend_code(observation_error) if isinstance(observation_error, BrowserError) else observation_error.code
+                    # The original input was acknowledged. A racing snapshot is
+                    # not a failed input and never warrants clicking again.
+                    if not expected and code in {"STALE_SNAPSHOT", "STALE_ELEMENT", "POST_ACTION_OBSERVATION_UNAVAILABLE"}:
+                        response["observation_error"] = {"code": code, "next_action": "observe_only"}
+                    else:
+                        raise
+                if after is not None:
+                    response["destination"] = self._bounded_observation(after, {"output": "snapshot", "max_chars": 12000})
+                    response["navigation_observed"] = bool(before and (before.get("document_id") != after.get("document_id") or before.get("url") != after.get("url")))
+            if expected and not expected_close:
+                verified = self._condition_matches(after, expected)
                 if not verified:
                     self._finish(request_id, "unknown", "POSTCONDITION_UNCONFIRMED")
-                    return {"ok": False, "receipt": self._receipt_by_id(request_id),
+                    return {**response, "ok": False, "receipt": self._receipt_by_id(request_id),
                             "error": {"code": "POSTCONDITION_UNCONFIRMED", "message": "The input returned, but its requested effect is unconfirmed. Do not resend it.",
                                       "retryable": False, "ambiguous": True}}
-            self._finish(request_id, "succeeded", None, verified)
-            return {"ok": True, "result": result, "receipt": self._receipt_by_id(request_id),
-                    "verification": "postcondition_passed" if verified else "tool_returned_only"}
+                verification = "postcondition_passed"
+            self._finish(request_id, "succeeded", None, verified, verification)
+            return {**response, "ok": True, "result": result, "receipt": self._receipt_by_id(request_id), "verification": verification}
         except BrowserError as exc:
             code = self._backend_code(exc)
-            ambiguous = bool(getattr(exc, "ambiguous", False)) or execution_returned
+            ambiguous = bool(getattr(exc, "ambiguous", False)) or execution_returned or input_acknowledged
             state = "unknown" if ambiguous else "failed"
             self._finish(request_id, state, code)
             return {**self._error(code, "The mutation was not automatically retried. Inspect its receipt before deciding what to do next.", False, ambiguous),
-                    "receipt": self._receipt_by_id(request_id)}
+                    "receipt": self._receipt_by_id(request_id), "dispatched": True,
+                    "input_acknowledged": input_acknowledged, "automatic_replay_allowed": False,
+                    "failure_stage": "post_action_observation" if input_acknowledged else "dispatch"}
         except CoreError as exc:
             # The browser may already have acted. A failed durable completion
             # must not be converted into a definite failure or another attempt.
             error = self._error(exc.code, exc.message, False, True)
+            error.update(dispatched=True, input_acknowledged=input_acknowledged, automatic_replay_allowed=False,
+                         failure_stage="post_action_observation" if input_acknowledged else "dispatch")
             if not self._journal_fault:
                 self._finish(request_id, "unknown", exc.code)
                 error['receipt'] = self._receipt_by_id(request_id)
@@ -586,7 +805,8 @@ class Controller:
         except Exception:
             self._finish(request_id, "unknown", "UNKNOWN_EXECUTION_OUTCOME")
             return {**self._error("UNKNOWN_EXECUTION_OUTCOME", "The mutation outcome is uncertain. Do not resend it.", False, True),
-                    "receipt": self._receipt_by_id(request_id)}
+                    "receipt": self._receipt_by_id(request_id), "dispatched": True,
+                    "input_acknowledged": input_acknowledged, "automatic_replay_allowed": False}
         finally:
             if p.get("page_id") is not None:
                 self._invalidate_page(p["page_id"])
@@ -602,9 +822,9 @@ class Controller:
             raise CoreError("JOURNAL_UNAVAILABLE", "Action journaling failed. Restore storage and restart the broker before further mutations.",
                             ambiguous=ambiguous) from None
 
-    def _finish(self, request_id, state, code=None, verified=False):
-        self._journal_write("UPDATE actions SET state=?,error_code=?,verified=?,updated=? WHERE request_id=?",
-                            (state, code, int(verified), time.time(), request_id), ambiguous=True)
+    def _finish(self, request_id, state, code=None, verified=False, verification_kind=None):
+        self._journal_write("UPDATE actions SET state=?,error_code=?,verified=?,verification_kind=?,updated=? WHERE request_id=?",
+                            (state, code, int(verified), verification_kind, time.time(), request_id), ambiguous=True)
 
     def _receipt_by_id(self, request_id):
         return self._receipt(self._db.execute("SELECT * FROM actions WHERE request_id=?", (request_id,)).fetchone())
@@ -614,6 +834,8 @@ class Controller:
         return {"request_id": row["request_id"], "operation": row["operation"], "page_id": row["page_id"],
                 "target_id": row["target_id"],
                 "state": row["state"], "error_code": row["error_code"], "outcome_verified": bool(row["verified"]),
+                "input_acknowledged": bool(row["input_acknowledged"]), "expected_tab_close": bool(row["expected_close"]),
+                "verification_kind": row["verification_kind"],
                 "dispatch_attempts": row["attempts"], "created_at": row["created"], "updated_at": row["updated"],
                 "reconciliation": row["reconciliation"]}
 
@@ -641,6 +863,8 @@ class Controller:
                 and (not row["target_id"] or row["target_id"] != observation.get("target_id"))):
             raise CoreError("RECONCILIATION_TARGET_MISMATCH", "The observation belongs to a different page.")
         self._validate_expect(p.get("expect"))
+        if (p.get("expect") or {}).get("tab_closed"):
+            raise CoreError("INVALID_ARGUMENT", "Use reconcile_closed for target-closure evidence.")
         if row["reconciliation"] and row["reconciliation"] != p["observed_outcome"]:
             raise CoreError("RECONCILIATION_CONFLICT", "The recorded reconciliation cannot be silently changed.")
         verified = False
@@ -662,11 +886,56 @@ class Controller:
                 raise CoreError("POSTCONDITION_UNCONFIRMED", "The reconciliation postcondition is not present.", ambiguous=True)
         # Without a supported postcondition this remains explicitly a client's
         # report, not independent proof. The original request is never replayed.
-        self._journal_write("UPDATE actions SET reconciliation=?,state=?,error_code=?,verified=?,updated=? WHERE request_id=?",
+        self._journal_write("UPDATE actions SET reconciliation=?,state=?,error_code=?,verified=?,verification_kind=?,updated=? WHERE request_id=?",
                             (p["observed_outcome"], "succeeded" if verified else row["state"],
-                             None if verified else row["error_code"], int(verified), time.time(), p["request_id"]))
+                             None if verified else row["error_code"], int(verified),
+                             "postcondition_passed" if verified else "client_reported_with_fresh_observation", time.time(), p["request_id"]))
         return {"ok": True, "receipt": self._receipt_by_id(p["request_id"]),
                 "verification": "postcondition_passed" if verified else "client_reported_with_fresh_observation", "automatic_replay_allowed": False}
+
+    def _reconcile_closed(self, p, client):
+        self._schema(p, {"request_id", "expected_epoch", "target_id", "destination_page_id",
+                         "destination_observation_token", "expect"}, {"request_id", "expected_epoch", "target_id"})
+        row = self._owned_receipt(p["request_id"], client)
+        if row["state"] != "unknown":
+            raise CoreError("RECONCILIATION_NOT_NEEDED", "Only unknown outcomes accept a closure reconciliation.")
+        if row["reconciliation"] and row["reconciliation"] != "closed_target_observed":
+            raise CoreError("RECONCILIATION_CONFLICT", "The recorded reconciliation cannot be silently changed.")
+        if not row["target_id"] or row["target_id"] != p["target_id"]:
+            raise CoreError("RECONCILIATION_TARGET_MISMATCH", "The supplied stable target does not match the original action.")
+        self._check_epoch(p)
+        initial_epoch = self._epoch
+        destination_fields = {"destination_page_id", "destination_observation_token", "expect"}
+        present = destination_fields & set(p)
+        if present and present != destination_fields:
+            raise CoreError("INVALID_ARGUMENT", "Destination evidence requires page, observation token, and url/text postcondition together.")
+        destination = None
+        if present:
+            self._validate_expect(p["expect"])
+            if not p["expect"] or p["expect"].get("tab_closed"):
+                raise CoreError("INVALID_ARGUMENT", "Destination evidence requires a url/text postcondition.")
+            page_id = self._page_id(p["destination_page_id"])
+            observation = self._check_observation(page_id, {"observation_token": p["destination_observation_token"]}, client)
+            fresh = self._after_action(page_id, observation.get("target_id"), initial_epoch)
+            self._check_observation(page_id, {"observation_token": p["destination_observation_token"]}, client)
+            if fresh.get("document_id") != observation.get("document_id") or fresh.get("url") != observation.get("url"):
+                raise CoreError("PAGE_CHANGED", "The destination changed after observation; observe it again.", retryable=True)
+            if fresh.get("target_id") == row["target_id"]:
+                raise CoreError("TARGET_STILL_OPEN", "The original target is still open.", ambiguous=True)
+            if not self._condition_matches(fresh, p["expect"]):
+                raise CoreError("POSTCONDITION_UNCONFIRMED", "The destination postcondition is not present.", ambiguous=True)
+            destination = {"target_id": fresh.get("target_id"), "postcondition_verified": True,
+                           "causality_verified": False, "page": self._bounded_observation(fresh, {"output": "snapshot", "max_chars": 12000})}
+        evidence = self._closed_evidence(row["target_id"], initial_epoch)
+        verified = bool(row["expected_close"])
+        verification = "expected_tab_closed" if verified else "closed_target_observed_business_outcome_unknown"
+        self._journal_write("UPDATE actions SET reconciliation=?,state=?,error_code=?,verified=?,verification_kind=?,updated=? WHERE request_id=?",
+                            ("closed_target_observed", "succeeded" if verified else "unknown",
+                             None if verified else row["error_code"], int(verified), verification, time.time(), p["request_id"]))
+        return {"ok": True, "receipt": self._receipt_by_id(p["request_id"]), "verification": verification,
+                "closure_evidence": evidence, "destination_evidence": destination,
+                "business_outcome": "not_inferred_from_tab_close", "automatic_replay_allowed": False,
+                "dispatched": False}
 
     def close(self):
         with self._lock:

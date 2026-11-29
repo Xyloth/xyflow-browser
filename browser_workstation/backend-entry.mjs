@@ -1,7 +1,7 @@
 /**
  * Additive adapter for chrome-devtools-mcp 1.13.0. Ordinary browser operations
- * retain the upstream handlers and access checks. The one private RPC method
- * reads an authoritative CDP frame/loader identity; no page JavaScript, generic
+ * retain the upstream handlers and access checks. Fixed private read methods
+ * inspect authoritative CDP frame/loader and target identity; no page JavaScript, generic
  * CDP command, credential access, or dialog handling is exposed.
  */
 import '../node_modules/chrome-devtools-mcp/out/Default/gen/src/utils/polyfill.js';
@@ -9,6 +9,8 @@ import {createHash} from 'node:crypto';
 import {BrowserManager} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/BrowserManager.js';
 import {McpServer} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/index.js';
 import {McpContext} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/McpContext.js';
+import {ToolHandler} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/ToolHandler.js';
+import {pressKey, drag} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/tools/input.js';
 import {ConfigParser} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/config/ConfigParser.js';
 import {StdioServerTransport, zod} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/third_party/index.js';
 import {VERSION} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/version.js';
@@ -82,10 +84,51 @@ server.server.server.setRequestHandler('workstation/connection_status', {
   result: zod.object({state: zod.string(), attempt_count: zod.number().int().nonnegative()}).strict(),
 }, async params => consentGate ? consentGate.status(params.start) : {state: 'not_applicable', attempt_count: 0});
 
-server.server.server.setRequestHandler('workstation/document_identity', {
-  params: zod.object({pageId: zod.number().int().positive()}).strict(),
+// Authoritative closed-target evidence. Never infer closure from a filtered
+// HTTP page list, a recycled page number, or a failed target query. This fixed
+// read-only method exposes no caller-selected CDP command or page expression.
+server.server.server.setRequestHandler('workstation/target_status', {
+  params: zod.object({targetId: zod.string().regex(/^[0-9a-f]{64}$/)}).strict(),
   result: zod.object({ok: zod.boolean()}).passthrough(),
 }, async params => {
+  try {
+    await context.ensureBrowser();
+    if (context.consumeReconnectNotice()) return {ok: false, error: 'session_changed'};
+    const browser = context.browser;
+    await context.createPagesSnapshot();
+    const connection = browser._connection;
+    if (!browser.connected || !connection?.send) throw new Error('No live inventory connection');
+    // getTargetInfos() intentionally swallows errors into an empty map. Do
+    // not use it: an unavailable inventory must never become closure proof.
+    const {targetInfos} = await connection.send('Target.getTargets');
+    if (!Array.isArray(targetInfos) || targetInfos.length > 10000 || targetInfos.some(info =>
+      !info || typeof info.targetId !== 'string' || !info.targetId ||
+      typeof info.url !== 'string' || typeof info.type !== 'string')) {
+      throw new Error('Invalid inventory');
+    }
+    if (new Set(targetInfos.map(info => info.targetId)).size !== targetInfos.length) {
+      throw new Error('Duplicate inventory identity');
+    }
+    if (!browser.connected || context.browser !== browser || context.consumeReconnectNotice()) {
+      return {ok: false, error: 'session_changed'};
+    }
+    const hash = value => createHash('sha256').update(value).digest('hex');
+    const knownPages = new Map(context.getPages().map(page => [page.targetId, page.id]));
+    const pages = targetInfos.filter(info => info.type === 'page').map(info => ({
+      id: knownPages.get(info.targetId) ?? null,
+      target_id: hash(info.targetId),
+      opener_target_id: typeof info.openerId === 'string' ? hash(info.openerId) : null,
+      url: info.url,
+    }));
+    return {ok: true, target_id: params.targetId,
+      closed: !targetInfos.some(info => hash(info.targetId) === params.targetId),
+      inventory_complete: true, identity_source: 'cdp_target_inventory', pages};
+  } catch {
+    return {ok: false, error: 'identity_unavailable'};
+  }
+});
+
+async function documentIdentity(params, boundPage = undefined) {
   if (!params || Object.keys(params).length !== 1 ||
       !Number.isSafeInteger(params.pageId) || params.pageId < 1) {
     return {ok: false, error: 'invalid_request'};
@@ -94,7 +137,8 @@ server.server.server.setRequestHandler('workstation/document_identity', {
     await context.ensureBrowser();
     if (context.consumeReconnectNotice()) return {ok: false, error: 'session_changed'};
     await context.createPagesSnapshot();
-    const page = context.getPageById(params.pageId);
+    const page = boundPage ?? context.getPageById(params.pageId);
+    if (page.id !== params.pageId) return {ok: false, error: 'page_missing'};
     await page.init({emulateFocus: false});
     page.throwIfDialogOpen();
     // A top-target Page.getFrameTree omits out-of-process iframe targets.
@@ -177,7 +221,78 @@ server.server.server.setRequestHandler('workstation/document_identity', {
       message.includes('page') && message.includes('not found') ? 'page_missing' : 'identity_unavailable';
     return {ok: false, error: code};
   }
-});
+}
+
+server.server.server.setRequestHandler('workstation/document_identity', {
+  params: zod.object({pageId: zod.number().int().positive()}).strict(),
+  result: zod.object({ok: zod.boolean()}).passthrough(),
+}, params => documentIdentity(params));
+
+const webKeys = ['Space', 'Enter', 'Escape', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft',
+  'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown', 'Backspace', 'Delete'];
+const controlNav = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'];
+const supportedKeys = new Set([...webKeys, ...webKeys.map(key => `Shift+${key}`), 'Control+A',
+  ...controlNav.map(key => `Control+${key}`), ...controlNav.map(key => `Control+Shift+${key}`)]);
+const identitySchema = {
+  expectedTargetId: zod.string().regex(/^[0-9a-f]{64}$/),
+  expectedDocumentId: zod.string().regex(/^[0-9a-f]{64}$/),
+};
+// Run the additional fence INSIDE the upstream page queue and after its normal
+// enabled/schema/dialog/access checks. Calling server.callTool after an outside
+// preflight would leave its queue wait unfenced. No vendor handler is patched.
+for (const [operation, factory, input] of [
+  ['press_key', pressKey, {key: zod.string().max(64).refine(key => supportedKeys.has(key))}],
+  ['drag', drag, {from_uid: zod.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/), to_uid: zod.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/)}],
+]) {
+  server.server.server.setRequestHandler(`workstation/guarded_${operation}`, {
+    params: zod.object({pageId: zod.number().int().positive(), ...input, ...identitySchema}).strict(),
+    result: zod.object({result: zod.object({}).passthrough(), guard_rejected: zod.boolean(),
+      guard_error: zod.string().nullable(), input_started: zod.boolean()}).strict(),
+  }, async params => {
+    let guardRejected = false;
+    let guardError = null;
+    let inputStarted = false;
+    const original = factory(config.resolved);
+    const verify = async page => {
+      const identity = await documentIdentity({pageId: params.pageId}, page);
+      if (!identity.ok || identity.target_id !== params.expectedTargetId || identity.document_id !== params.expectedDocumentId) {
+        guardRejected = true;
+        guardError = identity.ok ? 'stale_snapshot' : identity.error;
+        throw new Error('Guarded input stopped before dispatch');
+      }
+    };
+    const guarded = {...original, schema: {...original.schema, ...identitySchema},
+      handler: async (request, response, ctx) => {
+        await verify(request.page);
+        if (operation === 'drag') {
+          if (params.from_uid === params.to_uid) throw new Error('Invalid drag endpoints');
+          const from = await request.page.getElementByUid(params.from_uid);
+          const to = await request.page.getElementByUid(params.to_uid);
+          try {
+            // Scrolling a destination after mouse-down can cancel native HTML5
+            // drag. Prepare both endpoints before any pressed-button input.
+            await to.scrollIntoViewIfNeeded();
+            await from.scrollIntoViewIfNeeded();
+            if (!(await from.isIntersectingViewport({threshold: 1})) ||
+                !(await to.isIntersectingViewport({threshold: 1}))) {
+              throw new Error('Drag endpoints cannot both be fully visible; use keyboard reordering');
+            }
+          } finally {
+            await from.dispose();
+            await to.dispose();
+          }
+          await verify(request.page);
+        }
+        inputStarted = true;
+        await original.handler(request, response, ctx);
+      },
+    };
+    const handler = new ToolHandler(guarded, config, async () => context,
+      () => browserManager.abandonPendingAttempt());
+    const result = await handler.handle({...params, includeSnapshot: false});
+    return {result, guard_rejected: guardRejected, guard_error: guardError, input_started: inputStarted};
+  });
+}
 
 let shuttingDown = false;
 async function shutdown() {

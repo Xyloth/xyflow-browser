@@ -28,6 +28,22 @@ MAX_FRAME = 24 * 1024 * 1024
 MAX_SNAPSHOT_NODES = 10000
 _EOF = object()
 
+# Page input only. Text belongs in fill(); browser chrome, OS shortcuts, held
+# keys and clipboard/password-manager interaction are not exposed here.
+_WEB_KEYS = ("Space", "Enter", "Escape", "Tab", "ArrowUp", "ArrowDown", "ArrowLeft",
+             "ArrowRight", "Home", "End", "PageUp", "PageDown", "Backspace", "Delete")
+_CONTROL_NAV_KEYS = ("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End")
+SUPPORTED_KEYS = tuple(sorted(set(_WEB_KEYS) | {"Shift+" + key for key in _WEB_KEYS} |
+                              {"Control+A"} | {"Control+" + key for key in _CONTROL_NAV_KEYS} |
+                              {"Control+Shift+" + key for key in _CONTROL_NAV_KEYS}))
+
+
+def validate_key(key):
+    """Validate the documented, bounded page-key/chord vocabulary."""
+    if not isinstance(key, str) or key not in SUPPORTED_KEYS:
+        raise BrowserError("invalid_request", "Use a supported page navigation/edit key or chord; browser and OS shortcuts are unavailable.")
+    return key
+
 
 def safe_url(url: str) -> str:
     """Remove credentials/query/fragment from diagnostic URL representations."""
@@ -96,6 +112,8 @@ def classify_failure(text: str, mutation: bool) -> BrowserError:
         return BrowserError("invalid_control_value", "The control does not accept this value; inspect its current choices and state.", ambiguous=mutation)
     if any(x in t for x in ("not allowed", "access denied", "cannot be scripted", "permission denied", "user rejected", "consent denied", "consent declined", "policy denied", "policy violation", "blocked by policy", "blocked by security", "blocked by blocklist", "denied by policy")):
         return BrowserError("access_denied", "The browser denied this operation; no fallback or automatic retry is allowed.", ambiguous=mutation)
+    if "drag endpoints cannot both be fully visible" in t:
+        return BrowserError("drag_not_visible", "Both drag endpoints must fit visibly before drag input; observe again and use keyboard reordering when available.", ambiguous=mutation)
     if "could not connect to chrome" in t:
         return BrowserError("connection_unavailable", "Chrome is unavailable or its explicit connection permission has not been enabled; this controller will not change that setting.", ambiguous=mutation)
     if "no snapshot found" in t:
@@ -109,7 +127,9 @@ def classify_failure(text: str, mutation: bool) -> BrowserError:
         return BrowserError("page_missing", "The selected page no longer exists; re-list pages.", ambiguous=mutation)
     if any(x in t for x in ("timeout", "timed out")):
         return BrowserError("timeout", "The browser operation timed out; inspect the destination before repeating an action.", ambiguous=mutation)
-    if any(x in t for x in ("connection closed", "target closed", "session closed", "disconnected", "socket")):
+    if "target closed" in t and not any(x in t for x in ("connection closed", "disconnected", "socket")):
+        return BrowserError("target_closed", "The action target closed; inspect target identity and receipt before any further action.", ambiguous=mutation)
+    if any(x in t for x in ("connection closed", "session closed", "disconnected", "socket")):
         return BrowserError("disconnected", "The browser connection was lost; reconcile any in-flight action before reconnecting.", ambiguous=mutation)
     return BrowserError("backend_error", "The browser backend rejected or failed this operation; inspect current state.", ambiguous=mutation)
 
@@ -284,10 +304,10 @@ def snapshot_view(tree):
         raise BrowserError("protocol_error", "The backend did not return a structured page snapshot.")
     elements = []
     lines = []
-    stack = [(tree, 0)]
+    stack = [(tree, 0, None)]
     seen = set()
     while stack:
-        node, depth = stack.pop()
+        node, depth, parent_uid = stack.pop()
         if not isinstance(node, dict) or depth > 100:
             raise BrowserError("protocol_error", "The page snapshot is malformed or excessively deep.")
         if len(elements) >= MAX_SNAPSHOT_NODES:
@@ -301,7 +321,8 @@ def snapshot_view(tree):
             seen.add(uid)
             # Field values are deliberately never included, even for text inputs.
             # An explicitly authored label is preserved so the agent can locate it.
-            element = {"uid": uid, "role": role, "name": name}
+            element = {"uid": uid, "role": role, "name": name,
+                       "depth": depth, "parent_uid": parent_uid}
             for key in ("disabled", "checked", "selected", "expanded", "required"):
                 if key in node:
                     element[key] = node[key]
@@ -310,7 +331,7 @@ def snapshot_view(tree):
         children = node.get("children", [])
         if not isinstance(children, list):
             raise BrowserError("protocol_error", "The page snapshot has invalid children.")
-        stack.extend((child, depth + 1) for child in reversed(children))
+        stack.extend((child, depth + 1, uid or parent_uid) for child in reversed(children))
     return "\n".join(lines), elements
 
 
@@ -574,12 +595,39 @@ class GoogleBackend:
             raise
 
     def _tool(self, name, arguments, *, mutation=False):
-        result = self._browser_request("tools/call", {"name": name, "arguments": arguments}, mutation=mutation)
+        pre_input_failure = False
+        if name in {"guarded_press_key", "guarded_drag"}:
+            wrapped = self._browser_request("workstation/" + name, arguments, mutation=mutation)
+            if (not isinstance(wrapped, dict) or type(wrapped.get("guard_rejected")) is not bool or
+                    type(wrapped.get("input_started")) is not bool or not isinstance(wrapped.get("result"), dict)):
+                raise BrowserError("protocol_error", "The guarded input result is invalid.", ambiguous=mutation)
+            if wrapped["guard_rejected"]:
+                if wrapped["input_started"] or not wrapped["result"].get("isError"):
+                    raise BrowserError("protocol_error", "The guarded input evidence is contradictory.", ambiguous=mutation)
+                code = wrapped.get("guard_error")
+                if code not in {"stale_snapshot", "session_changed", "page_missing", "identity_unavailable", "authentication_required", "access_denied"}:
+                    raise BrowserError("protocol_error", "The guarded input failure classification is invalid.", ambiguous=mutation)
+                if code == "session_changed":
+                    self.epoch = uuid.uuid4().hex
+                raise BrowserError(code, "The queued input identity check stopped this operation; no key or drag input was dispatched.")
+            if wrapped.get("guard_error") is not None:
+                raise BrowserError("protocol_error", "The guarded input evidence is contradictory.", ambiguous=mutation)
+            result = wrapped["result"]
+            # The fixed helper reports this only before invoking the upstream
+            # input handler. Preparation can scroll, but no key or pressed-
+            # button drag was sent. Preserve this proof for a failed receipt
+            # so an ordinary fresh keyboard fallback is not locked out.
+            if not wrapped["input_started"]:
+                if result.get("isError") is not True:
+                    raise BrowserError("protocol_error", "The guarded input did not start and returned no definite failure.", ambiguous=mutation)
+                pre_input_failure = True
+        else:
+            result = self._browser_request("tools/call", {"name": name, "arguments": arguments}, mutation=mutation)
         if not isinstance(result, dict):
             raise BrowserError("protocol_error", "The backend tool result is invalid.", ambiguous=mutation)
         if result.get("isError"):
             text = "\n".join(str(c.get("text", "")) for c in result.get("content", []) if isinstance(c, dict))
-            error = classify_failure(text, mutation)
+            error = classify_failure(text, mutation and not pre_input_failure)
             if error.code == "timeout":
                 raise BrowserError("operation_timeout", "The browser operation exceeded its deadline; inspect the page before deciding whether another action is needed.", ambiguous=error.ambiguous)
             if self.mode == "enrolled" and error.code in ("disconnected", "connection_unavailable"):
@@ -689,9 +737,66 @@ class GoogleBackend:
                     "document_id": last_identity["document_id"], "target_id": last_identity["target_id"],
                     "frames": last_identity.get("frames", [])}
 
+    def target_status(self, target_id):
+        """Read a stable target's presence from complete live CDP inventory.
+
+        The closed bit is based on every target, not only permitted web pages.
+        Returned destination metadata is restricted to the enrolled web scope.
+        A failed query, protocol change or reconnect is never closure evidence.
+        """
+        if not isinstance(target_id, str) or not re.fullmatch(r"[0-9a-f]{64}", target_id):
+            raise BrowserError("invalid_request", "A stable target identity is required.")
+        with self._lock:
+            epoch = self.epoch
+            result = self._browser_request("workstation/target_status", {"targetId": target_id})
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                code = result.get("error", "identity_unavailable") if isinstance(result, dict) else "protocol_error"
+                if code == "session_changed":
+                    self.epoch = uuid.uuid4().hex
+                raise BrowserError(code, "The live target inventory could not be verified.")
+            if self.epoch != epoch:
+                raise BrowserError("session_changed", "The browser connection changed during the target inventory read.")
+            pages = result.get("pages")
+            if (result.get("target_id") != target_id or type(result.get("closed")) is not bool or
+                    result.get("inventory_complete") is not True or result.get("identity_source") != "cdp_target_inventory" or
+                    not isinstance(pages, list) or len(pages) > MAX_SNAPSHOT_NODES):
+                raise BrowserError("protocol_error", "The target inventory response is incomplete or invalid.")
+            output = []
+            seen = set()
+            for page in pages:
+                if (not isinstance(page, dict) or not isinstance(page.get("target_id"), str) or
+                        not re.fullmatch(r"[0-9a-f]{64}", page["target_id"]) or page["target_id"] in seen or
+                        (page.get("id") is not None and (type(page["id"]) is not int or page["id"] < 1)) or
+                        (page.get("opener_target_id") is not None and (not isinstance(page["opener_target_id"], str) or
+                          not re.fullmatch(r"[0-9a-f]{64}", page["opener_target_id"])))):
+                    raise BrowserError("protocol_error", "The target inventory contains invalid identities.")
+                seen.add(page["target_id"])
+                try:
+                    self._check_url(page.get("url"))
+                except BrowserError:
+                    continue
+                output.append({key: page.get(key) for key in ("id", "target_id", "opener_target_id", "url")})
+            if result["closed"] and target_id in seen:
+                raise BrowserError("protocol_error", "The target inventory contradicts its closure result.")
+            return {"target_id": target_id, "closed": result["closed"], "epoch": self.epoch,
+                    "inventory_complete": True, "identity_source": "cdp_target_inventory", "pages": output}
+
     def execute(self, operation, page_id, args):
         with self._lock:
             self._page(page_id)
+            action_epoch = self.epoch
+            expect_closed = args.get("expect_tab_closed", False)
+            if type(expect_closed) is not bool:
+                raise BrowserError("invalid_request", "Expected tab closure must be boolean.")
+            expected_target = args.get("expected_target_id")
+            expected_document = args.get("expected_document_id")
+            if operation in ("press_key", "drag") or expect_closed:
+                if (not isinstance(expected_target, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_target) or
+                        not isinstance(expected_document, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_document)):
+                    raise BrowserError("invalid_request", "Fresh target and document identities are required for this operation.")
+                identity = self._document_identity(page_id)
+                if self.epoch != action_epoch or identity["target_id"] != expected_target or identity["document_id"] != expected_document:
+                    raise BrowserError("stale_snapshot", "The target or document changed before input; obtain a fresh observation.")
             params = {"pageId": page_id}
             if operation == "navigate":
                 params.update(url=self._check_url(args.get("url")), type="url", handleBeforeUnload="dismiss",
@@ -714,6 +819,19 @@ class GoogleBackend:
                         raise BrowserError("access_denied", "The upload file is outside the configured file roots or is unavailable.")
                     params["filePaths"] = [str(path)]
                 name = "upload_file" if operation == "upload" else operation
+            elif operation == "press_key":
+                params.update(key=validate_key(args.get("key")), expectedTargetId=expected_target,
+                              expectedDocumentId=expected_document)
+                name = "guarded_press_key"
+            elif operation == "drag":
+                for field in ("from_uid", "to_uid"):
+                    if not isinstance(args.get(field), str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", args[field]):
+                        raise BrowserError("invalid_request", "Drag requires two fresh valid element identities.")
+                if args["from_uid"] == args["to_uid"]:
+                    raise BrowserError("invalid_request", "Drag source and destination must be different elements.")
+                params.update(from_uid=args["from_uid"], to_uid=args["to_uid"], expectedTargetId=expected_target,
+                              expectedDocumentId=expected_document)
+                name = "guarded_drag"
             elif operation == "screenshot":
                 name = "take_screenshot"
                 screenshot_dir = self.state_dir / "screenshots"
@@ -722,7 +840,32 @@ class GoogleBackend:
                 params.update(format="jpeg", quality=70, fullPage=False, filePath=str(screenshot_path))
             else:
                 raise BrowserError("invalid_request", "Unsupported browser operation.")
-            result = self._tool(name, params, mutation=operation != "screenshot")
+            def closed_result(acknowledged):
+                evidence = self.target_status(expected_target)
+                if self.epoch != action_epoch or evidence["epoch"] != action_epoch:
+                    raise BrowserError("session_changed", "The browser connection changed after input.", ambiguous=True)
+                if not evidence["closed"]:
+                    return None
+                return {"ok": True, "operation": operation, "page_id": page_id, "target_id": expected_target,
+                        "epoch": self.epoch, "input_dispatched": True, "input_acknowledged": acknowledged,
+                        "tab_closed": True, "closure_evidence": evidence,
+                        "verification": "expected_target_closed; application outcome requires independent evidence"}
+
+            try:
+                result = self._tool(name, params, mutation=operation != "screenshot")
+            except BrowserError as error:
+                # A target can close while Google's handler is returning. Only
+                # a declared closure with live stable-target proof can turn
+                # that into a verified closure outcome. Denials and transport
+                # replacement remain terminal/uncertain, without retries.
+                if expect_closed and error.code in {"target_closed", "page_missing", "stale_element", "stale_snapshot"}:
+                    try:
+                        closed = closed_result(False)
+                    except BrowserError:
+                        closed = None
+                    if closed is not None:
+                        return closed
+                raise
             if operation == "navigate":
                 message = result.get("structuredContent", {}).get("message", "")
                 if "unable to navigate" in message.lower():
@@ -736,11 +879,23 @@ class GoogleBackend:
                         "bytes": screenshot_path.stat().st_size, "mime_type": "image/jpeg",
                         "page_id": page_id, "epoch": self.epoch}
             # Never return backend echo text, which may contain filled values.
+            if expect_closed:
+                try:
+                    closed = closed_result(True)
+                except BrowserError as error:
+                    error.ambiguous = True
+                    error.input_acknowledged = True
+                    raise
+                if closed is not None:
+                    return closed
             try:
                 current = self._page(page_id)
             except BrowserError as error:
-                raise BrowserError(error.code, error.message, ambiguous=True) from None
+                failure = BrowserError(error.code, error.message, ambiguous=True)
+                failure.input_acknowledged = True
+                raise failure from None
             return {"ok": True, "operation": operation, "page_id": page_id, "url": current["url"], "epoch": self.epoch,
+                    "input_dispatched": True, "input_acknowledged": True,
                     "verification": "backend_acknowledged; application outcome requires observation"}
 
     def reconnect(self):
