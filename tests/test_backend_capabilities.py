@@ -38,7 +38,7 @@ class PageKeyContractTests(unittest.TestCase):
 
     def test_target_close_is_not_transport_disconnection(self):
         self.assertEqual(classify_failure("Protocol error: Target closed", True).code, "target_closed")
-        self.assertEqual(classify_failure("Target closed; connection closed", True).code, "disconnected")
+        self.assertEqual(classify_failure("Target closed; connection closed", True).code, "connection_lost")
 
     def test_snapshot_hierarchy_survives_unidentified_intermediate_nodes(self):
         tree = {"id": "0", "role": "RootWebArea", "children": [

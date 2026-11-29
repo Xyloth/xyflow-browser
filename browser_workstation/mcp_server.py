@@ -73,6 +73,10 @@ def create_server(client=None) -> FastMCP:
                       "Use existing signed-in sessions. Do not invoke saved-password autofill, reveal/copy stored passwords, "
                       "or trigger password-manager/Windows authentication prompts; James has paused those workflows. "
                       "These tools do not override browser, OS or agent access denials. "
+                      "For every hiccup, limitation, recovered workaround or improvement idea, use the local feedback tools; "
+                      "broker failures are logged automatically. Report observed facts separately from hypotheses. "
+                      "Never attach passwords, tokens, URLs, page content or raw tool dumps. Log promptly, then continue the authorized task. "
+                      "Use recovery_status/recovery_plan for typed bounded recovery; do not reconnect after a mere read timeout. "
                       "No native authentication, arbitrary script execution or credential export tools are exposed."),
         log_level="WARNING",
     )
@@ -84,9 +88,56 @@ def create_server(client=None) -> FastMCP:
     def browser_status() -> dict:
         """Read running/latest release, capability notes, connection and recovery status without connecting Chrome."""
         return {**connection.call("status", {}),
-                "adapter": {"version": __version__, "catalog_revision": "0.3",
-                            "tool_count": 20, "notes_path": NOTES_PATH,
+                "adapter": {"version": __version__, "catalog_revision": "0.4",
+                            "tool_count": 25, "notes_path": NOTES_PATH,
                             "existing_chat_catalog_refreshed": "not_proven_by_status"}}
+
+    @server.tool(annotations=read)
+    def browser_recovery_status(page_id: PageId | None = None,
+                                limit: Annotated[int, Field(ge=1, le=50, strict=True)] = 20) -> dict:
+        """Read this actor's durable incidents and shared blockers; does not connect or replay browser input."""
+        params = {"limit": limit}
+        if page_id is not None: params["page_id"] = page_id
+        return connection.call("recovery_status", params)
+
+    @server.tool(annotations=read)
+    def browser_recovery_plan(incident_id: RequestId | None = None, page_id: PageId | None = None) -> dict:
+        """Get a current evidence-based next step after a failure; preserves leases and uncertain receipts. A plan never executes its proposed action."""
+        params = {}
+        if incident_id is not None: params["incident_id"] = incident_id
+        if page_id is not None: params["page_id"] = page_id
+        return connection.call("recovery_plan", params)
+
+    @server.tool(annotations=control)
+    def browser_report_feedback(report_id: RequestId,
+                                kind: Literal["failure", "limitation", "recovery", "idea"],
+                                component: Literal["browser", "desktop", "connector", "workflow"],
+                                evidence: Literal["observed", "hypothesis", "suggestion"],
+                                code: RequestId,
+                                summary: Annotated[str, Field(min_length=1, max_length=1000)],
+                                operation: RequestId | None = None,
+                                suggestion: Annotated[str, Field(min_length=1, max_length=2000)] | None = None,
+                                task_ref: RequestId | None = None, related_id: RequestId | None = None) -> dict:
+        """Record a sanitized hiccup, limitation, successful workaround or improvement idea in the shared local backlog. Use opaque IDs and abstract descriptions, never credentials, URLs, copied page content or raw tool dumps. Reuse report_id on delivery retry. Does not change browser/OS settings or implement ideas."""
+        return connection.call("feedback_report", {k: v for k, v in locals().items()
+            if k not in {"connection"} and v is not None})
+
+    @server.tool(annotations=read)
+    def browser_feedback_list(after: Annotated[int, Field(ge=0, strict=True)] = 0,
+                              limit: Annotated[int, Field(ge=1, le=100, strict=True)] = 20,
+                              kind: Literal["failure", "limitation", "recovery", "idea"] | None = None,
+                              state: Literal["open", "acknowledged", "in_progress", "resolved", "deferred"] | None = None) -> dict:
+        """Read paginated shared reports, bounded native recovery events and recent resolutions. No model calls or automatic repairs; action receipts remain private to their actor."""
+        return connection.call("feedback_list", {k: v for k, v in
+            {"after": after, "limit": limit, "kind": kind, "state": state}.items() if v is not None})
+
+    @server.tool(annotations=control)
+    def browser_feedback_update(event_id: RequestId, update_id: RequestId,
+                                state: Literal["open", "acknowledged", "in_progress", "resolved", "deferred"],
+                                note: Annotated[str, Field(min_length=1, max_length=1000)]) -> dict:
+        """Append a triage/resolution note while preserving the original report. A workaround is not proof of a permanent fix; cite an opaque test/artifact ID without private content. Reuse update_id on retry."""
+        return connection.call("feedback_update", {"event_id": event_id, "update_id": update_id,
+                                                   "state": state, "note": note})
 
     @server.tool(annotations=read)
     def browser_list_pages() -> dict:
@@ -233,8 +284,16 @@ def create_server(client=None) -> FastMCP:
         return connection.call("resume", {})
 
     @server.tool(annotations=control)
-    def browser_reconnect() -> dict:
-        """Reconnect this broker's browser backend; invalidates stale observations and leases."""
+    def browser_reconnect(retire_stalled_read: Annotated[bool, Field(strict=True)] = False,
+                          expected_epoch: ShortId | None = None, incident_id: RequestId | None = None) -> dict:
+        """Explicit shared connection recovery; never automatic after a read timeout. Ordinary reconnect requires settled handlers and shared-work checks. Opt-in retire_stalled_read requires the current epoch and this actor's incident: the broker must prove stalled pure reads, no uncertain input/foreign leases/late denial, and owned-helper exit before replacement. Chrome stays open; its consent may recur. No mutation is replayed."""
+        if retire_stalled_read:
+            if expected_epoch is None or incident_id is None:
+                raise ValueError("Stalled-read retirement requires expected_epoch and this actor's incident_id.")
+            return connection.call("reconnect", {"retire_stalled_read": True,
+                "expected_epoch": expected_epoch, "incident_id": incident_id})
+        if expected_epoch is not None or incident_id is not None:
+            raise ValueError("Retirement proof fields require explicit retire_stalled_read=true.")
         return connection.call("reconnect", {})
 
     return server

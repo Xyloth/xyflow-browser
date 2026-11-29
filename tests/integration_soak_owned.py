@@ -117,6 +117,14 @@ async def run(cycles=24, idle_seconds=95):
                         helper=backend._rpc.process
                         helper.terminate();helper.wait(timeout=10)
                         report['helper_processes_terminated']+=1
+                        failed=await call(a,'list_pages')
+                        check('helper_exit_is_not_implicitly_reconnected',not failed.get('ok') and
+                            failed.get('recovery',{}).get('automatic_reconnect_allowed') is False)
+                        reviewed=await call(a,'status')
+                        check('explicit_reconnect_has_no_shared_work',reviewed.get('ok') and
+                            not reviewed.get('leases') and reviewed['unresolved_actions']==0)
+                        reconnected=await call(a,'reconnect')
+                        check('explicit_owned_helper_reconnect',reconnected.get('ok'))
                         recovered=await call(a,'list_pages')
                         check('read_recovered_after_actual_helper_exit',recovered.get('ok'))
                         check('owned_browser_survived_helper_crash',browser_process.poll() is None)

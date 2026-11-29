@@ -5,6 +5,7 @@ import json
 import signal
 import threading
 import os
+import sqlite3
 from pathlib import Path
 
 from . import __version__
@@ -12,6 +13,7 @@ from .backend import GoogleBackend
 from .core import Controller
 from .ipc import PipeServer
 from .build_info import source_identity, build_status, release_status
+from .feedback import FeedbackService
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -43,9 +45,22 @@ def main():
     startup_identity = source_identity(ROOT)
     backend = GoogleBackend(config)
     controller = Controller(backend, config['state_dir'])
+    try:
+        feedback = FeedbackService(config['state_dir'],
+            desktop_incidents=ROOT/'state'/'desktop-recovery'/'incidents.jsonl',
+            source_sha256=startup_identity)
+    except (OSError, sqlite3.Error):
+        feedback = None  # Reporting outage must not disable unrelated browser work.
     stopped = threading.Event()
     def handler(method, params, client_id):
+        if method in ('feedback_report', 'feedback_list', 'feedback_update'):
+            if feedback is None:
+                return {'ok': False, 'error': {'code': 'FEEDBACK_UNAVAILABLE',
+                    'message': 'Local feedback storage is unavailable; continue independent authorized work.'}}
+            return feedback.dispatch(method, params, client_id)
         result = controller.dispatch(method, params, client_id)
+        if feedback is not None:
+            feedback.record_result(method, result, client_id)
         if method == 'status' and result.get('ok'):
             result['connection_mode'] = 'isolated-test' if config.get('mode','test') == 'test' else 'enrolled'
             result['profile_connection_authorized'] = config.get('mode') == 'enrolled'
@@ -53,6 +68,11 @@ def main():
             result['broker_pid'] = os.getpid()
             result['build'] = build_status(ROOT, startup_identity)
             result['product'] = release_status(ROOT, startup_identity, __version__, result['build'])
+            result['feedback'] = {'state': 'available' if feedback is not None else 'unavailable',
+                'automatic_browser_failures': feedback is not None,
+                'logging_failures': feedback.logging_failures if feedback is not None else None,
+                'notes_path': str(ROOT/'IMPROVEMENTS.md'), 'automatic_fixes': False,
+                'model_calls': 0}
             result['client_id'] = client_id
             if hasattr(backend,'connection_status'):
                 result['browser_connection'] = backend.connection_status()
@@ -72,5 +92,6 @@ def main():
         server.close()
         close = getattr(controller, 'close', None)
         if close: close()
+        if feedback is not None: feedback.close()
 
 if __name__ == '__main__': main()

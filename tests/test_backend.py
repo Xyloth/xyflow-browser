@@ -112,7 +112,7 @@ class MetadataTests(unittest.TestCase):
         self.assertFalse(classify_failure("timeout", False).ambiguous)
 
     def test_dialog_is_not_dismissed(self):
-        self.assertEqual(classify_failure("Open dialog: confirm", False).code, "authentication_required")
+        self.assertEqual(classify_failure("Open dialog: confirm", False).code, "dialog_open")
 
 
 class BackendContractTests(unittest.TestCase):
@@ -236,6 +236,8 @@ class BackendContractTests(unittest.TestCase):
         owned.poll.return_value = None
         self.backend._browser = owned
         rpc = Mock()
+        rpc.health.return_value = {"state": "ready", "outstanding_request_count": 0,
+                                   "late_terminal_notice_pending": False}
         self.backend._rpc = rpc
         self.backend._start = Mock()
         old = self.backend.epoch
@@ -425,7 +427,7 @@ class EnrollmentTests(unittest.TestCase):
         try:
             for _ in range(3):
                 result = c.dispatch("list_pages", {}, "consent-test")
-                self.assertEqual(result["error"]["code"], "AUTHENTICATION_REQUIRED")
+                self.assertEqual(result["error"]["code"], "CONSENT_REQUIRED")
                 self.assertFalse(result["error"]["retryable"])
             b.reconnect.assert_not_called()
             calls = [entry for entry in rpc.request.call_args_list if entry.args[0] == "workstation/connection_status"]
@@ -439,7 +441,8 @@ class EnrollmentTests(unittest.TestCase):
         rpc = self.fake_connection(b)
         b._connection_state = "awaiting_authorization"
         rpc.request.side_effect = [{"state": "pending", "attempt_count": 1}, {"state": "connected", "attempt_count": 1}]
-        self.assertEqual(b.connection_status()["connection_gate"], {"state": "pending", "attempt_count": 1, "fresh": True})
+        self.assertEqual(b.connection_status()["connection_gate"], {"state": "pending", "attempt_count": 1, "fresh": True,
+                                                                  "deferred_for_pending_handler": False})
         self.assertEqual(b.connection_status()["connection_gate"]["state"], "connected")
         for call in rpc.request.call_args_list:
             self.assertEqual(call.args[:2], ("workstation/connection_status", {"start": False}))
@@ -454,7 +457,7 @@ class EnrollmentTests(unittest.TestCase):
             {"structuredContent": {"pages": [{"id": 1, "url": "https://example.com/", "title": "fixture"}]}}]
         with self.assertRaises(BrowserError) as ctx:
             b.list_pages()
-        self.assertEqual(ctx.exception.code, "authentication_required")
+        self.assertEqual(ctx.exception.code, "consent_required")
         self.assertEqual(b.list_pages()[0]["id"], 1)
         self.assertIs(b._rpc, rpc)
         self.assertEqual(rpc.request.call_args_list[1].args[1], {"start": False})
@@ -463,27 +466,29 @@ class EnrollmentTests(unittest.TestCase):
     def test_preconfirmation_transport_timeout_latches_no_retries(self):
         b = self.create()
         rpc = self.fake_connection(b)
-        rpc.request.side_effect = BrowserError("timeout", "synthetic status timeout")
-        for _ in range(3):
+        rpc.request.side_effect = BrowserError("transport_timeout", "synthetic starting-status timeout")
+        for index in range(3):
             with self.assertRaises(BrowserError) as ctx:
                 b.list_pages()
-            self.assertEqual(ctx.exception.code, "authentication_required")
+            self.assertEqual(ctx.exception.code, "transport_timeout" if index == 0 else "connection_lost")
         self.assertEqual(rpc.request.call_count, 1)
 
     def test_postdispatch_disconnect_latches_and_preserves_ambiguity(self):
         b = self.create()
         rpc = self.fake_connection(b)
         rpc.request.side_effect = [{"state": "connected", "attempt_count": 1},
-                                  BrowserError("disconnected", "synthetic", ambiguous=True)]
+                                  BrowserError("connection_lost", "synthetic", ambiguous=True)]
         with self.assertRaises(BrowserError) as ctx:
             b._tool("click", {"pageId": 1, "uid": "1_1"}, mutation=True)
-        self.assertEqual(ctx.exception.code, "authentication_required")
+        self.assertEqual(ctx.exception.code, "connection_lost")
         self.assertTrue(ctx.exception.ambiguous)
         self.assertEqual(b._connection_state, "reconnect_required")
 
     def test_explicit_reconnect_resets_single_attempt_latch(self):
         b = self.create()
         old_rpc = self.fake_connection(b)
+        old_rpc.health.return_value = {"state": "ready", "outstanding_request_count": 0,
+                                       "late_terminal_notice_pending": False}
         b._connection_state = "reconnect_required"
         b._connection_attempt_count = 1
         b.reconnect()
@@ -508,7 +513,7 @@ const assert = require('node:assert/strict');
   await Promise.resolve();
   for (let i=0;i<100;i++) { assert.equal(gate.status(i%2===0).state, 'pending'); }
   assert.equal(calls,1);
-  await assert.rejects(gate.requireConnected(), /Authentication required/);
+  await assert.rejects(gate.requireConnected(), /Consent required/);
   let onDisconnect;
   const browser = {connected:true, once(event, fn) { onDisconnect=fn; }};
   approve(browser); await gate.pending;
@@ -517,7 +522,7 @@ const assert = require('node:assert/strict');
   browser.connected=false; onDisconnect();
   for (let i=0;i<100;i++) assert.equal(gate.status(true).state,'failed');
   assert.equal(calls,1);
-  await assert.rejects(gate.requireConnected(), /Authentication required/);
+  await assert.rejects(gate.requireConnected(), /Connection lost/);
   let deniedCalls=0;
   const denied=new ConsentConnectionGate(async()=>{deniedCalls++;throw Error('denied');});
   denied.status(true);await denied.pending;
@@ -549,11 +554,11 @@ class ProtocolTests(unittest.TestCase):
         try:
             with self.assertRaises(BrowserError) as ctx:
                 rpc.request("mutate", mutation=True)
-            self.assertEqual(ctx.exception.code, "timeout")
+            self.assertEqual(ctx.exception.code, "transport_timeout")
             self.assertTrue(ctx.exception.ambiguous)
             with self.assertRaises(BrowserError) as retry:
                 rpc.request("read")
-            self.assertEqual(retry.exception.code, "disconnected")
+            self.assertEqual(retry.exception.code, "transport_timeout")
         finally:
             rpc.close()
 
@@ -563,7 +568,7 @@ class ProtocolTests(unittest.TestCase):
         try:
             with self.assertRaises(BrowserError) as ctx:
                 rpc.request("mutate", {"synthetic": "x" * (2 * 1024 * 1024)}, mutation=True)
-            self.assertEqual(ctx.exception.code, "timeout")
+            self.assertEqual(ctx.exception.code, "transport_write_failed")
             self.assertTrue(ctx.exception.ambiguous)
             self.assertTrue(rpc.tainted)
             self.assertLess(time.monotonic() - started, 3)

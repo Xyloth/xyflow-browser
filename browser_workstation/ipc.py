@@ -21,7 +21,8 @@ PROTOCOL_VERSION = 1
 METHODS = frozenset({"status", "list_pages", "open_page", "observe", "acquire", "release",
                      "navigate", "click", "fill", "upload", "screenshot", "reconcile",
                      "pause", "resume", "reconnect", "receipt", "press_key", "drag",
-                     "renew", "reconcile_closed"})
+                     "renew", "reconcile_closed", "recovery_status", "recovery_plan",
+                     "feedback_report", "feedback_list", "feedback_update"})
 MUTATIONS = frozenset({"open_page", "navigate", "click", "fill", "upload", "press_key", "drag"})
 
 if os.name == "nt":

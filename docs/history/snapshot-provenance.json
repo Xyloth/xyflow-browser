@@ -30,5 +30,13 @@
     "original_archive_sha256": "1b8511d9cf8aef6b8d71b3f4c662741faa2f695f8791a62f996ffbe760918cbe",
     "import_kind": "retrospective sanitized source snapshot",
     "changes": "Expose verified release identity and capabilities to older clients"
+  },
+  {
+    "version": "0.4.0",
+    "original_release_date": "2026-11-28",
+    "source_archive": "xyflow-browser-0.4.0-source.zip",
+    "original_archive_sha256": "1cf3814930a1b019d87026223dd6b9e32b1a34d6ce77e6da3529b7c997772b5b",
+    "import_kind": "retrospective sanitized source snapshot",
+    "changes": "Preserve late reads and add bounded recovery and shared feedback"
   }
 ]

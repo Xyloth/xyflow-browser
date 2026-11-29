@@ -230,7 +230,7 @@ async def run(enrolled=False):
                     inventory = {tool.name: tool.inputSchema for tool in (await session.list_tools()).tools}
                     click_schema = inventory['browser_click']
                     target_schema = click_schema['$defs'][click_schema['properties']['target']['$ref'].split('/')[-1]]
-                    check('real_mcp_catalog_uid_disambiguator', len(inventory) == 20 and 'uid' in target_schema['properties']
+                    check('real_mcp_catalog_uid_disambiguator', len(inventory) == 25 and 'uid' in target_schema['properties']
                           and set(target_schema['required']) == {'role', 'name'})
 
                     for case in ('write', 'hidden-write', 'blank', 'srcdoc'):

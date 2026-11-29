@@ -7,6 +7,8 @@ const source=readFileSync(new URL('../browser_workstation/backend-entry.mjs',imp
 const start=source.indexOf('async function documentIdentity(');
 const end=source.indexOf("\nserver.server.server.setRequestHandler('workstation/document_identity'",start);
 assert(start>0 && end>start);
+const queueHelpers=source.split('// BEGIN STATEFUL_READ_QUEUE')[1].split('// END STATEFUL_READ_QUEUE')[0];
+const coverageHelpers=source.split('// BEGIN SNAPSHOT_COVERAGE')[1].split('// END SNAPSHOT_COVERAGE')[0];
 
 function fixture(change=()=>{}) {
   let reads=0;
@@ -36,7 +38,7 @@ function fixture(change=()=>{}) {
   const page={id:1,targetId:'owned-target',async init(){},throwIfDialogOpen(){},
     pptrPage:{frames:()=>[outer,child],mainFrame:()=>outer}};
   const context={async ensureBrowser(){},consumeReconnectNotice:()=>false,async createPagesSnapshot(){},getPageById:()=>page};
-  const fn=new Function('context','createHash',source.slice(start,end)+'; return documentIdentity;')(context,createHash);
+  const fn=new Function('context','createHash',queueHelpers+coverageHelpers+source.slice(start,end)+'; return documentIdentity;')(context,createHash);
   return {run:()=>fn({pageId:1}),reads:()=>reads};
 }
 

@@ -1,4 +1,52 @@
-# XyFlow Browser 0.3.1 adoption review — November 27, 2026
+# XyFlow Browser and desktop recovery 0.4.0 — November 28, 2026
+
+**Installed, connected and verified.** The canonical installation remains authoritative through `CURRENT-RELEASE.json` and live `browser_status`. Prepared code and owned fixtures do not prove installation or user-profile consent.
+
+| Evidence | Result and scope |
+|---|---|
+| Full Python discovery with both owned-Chrome flags enabled | **615 passed, zero skipped**, including the final status-poll regression and shared-log configuration test. `evidence/recovery-unit-release.log`; 68.4 seconds. |
+| Planner state exploration | 17,680 synthetic state combinations, within three unittest methods; not additional independent tests. |
+| Supported native desktop helper | **43 Node fixture tests**, including the final ephemeral error-diagnostic correction. Actual Windows `@oai/sky` fixture acceptance: 13 checks on an owned Tk window, four reconciled actions, duplicate-input suppression, observed modal dismissal and released shared lease. `evidence/native-acceptance-040.json` identifies that tested module hash. Subsequent installed Chrome consent validation is recorded separately. |
+| Nested frame and reactive input recovery | 25 real isolated Chrome checks, including 13 nested frame documents, hidden/inert duplicate controls, reactive input events, exactly-once submission, frame churn and an actual omitted-frame diagnostic. `evidence/recovery-owned-browser.json`. This is not a vendor-training or React-specific reproduction. |
+| Existing functionality | 40 owned-browser, 54 capability, 67 editor-followup and 29 MCP acceptance checks. Corresponding November 28 files are under `evidence/`. |
+| Endurance with actual helper crashes | 603 checks, 24 cycles, two MCP clients, 95 seconds of real idle time, three owned helper crashes and 48 submissions exactly once; 98 durable actions. `evidence/owned-soak-20261128-150351.json`. Chrome test profile was isolated and closed afterward. |
+| Shared feedback | Real Windows named-pipe broker and fresh MCP adapter checks, concurrent/idempotent writes, transaction rollback, durable triage, redaction, old-catalog CLI, automatic failure/partial/recovery events and no competing log on bad configuration. Included in unittest totals. |
+
+Initial failing tests and corrected harness assumptions remain in `evidence/`. Current recovery deliberately requires explicit reconnect after genuine helper death; an old soak expectation of automatic reconnect was updated accordingly. Fixture assertions remain separate from unique unittest totals; they are not added into a misleading grand total.
+
+## Actual installed acceptance
+
+The final controller runs source `45da47bb41539eacbe07c7a8d3771148907d3791c4c769bf23e4cc637cacd19a` and is unpaused. Original 16 tab URL inventory entries and all columns of 2,631 existing action receipts survived unchanged; 17 tabs were present afterward. The old listing did not expose stable target IDs, so tab proof uses URL multiplicities, not invented target identity. Two historical unknown receipts remain unchanged.
+
+Two controlled controller-only loads were needed: the first live test exposed omitted native error detail, then the narrow diagnostic correction passed five added tests and was activated. The final native module hash is `e7e67b9993face27dc9f83c97ae411cb3499934cd7dd0551306e7c3dbcb98b91`. On that exact module, an observed coordinate click completed Chrome's normal existing-profile Allow; fresh native state and broker connection status verified it. This does not prove universal protected-dialog access or permanent consent. The first indexed click returned unknown; it was reconciled as not applied against the still-pending dialog before the alternative input. No user-page form, login or submission was performed.
+
+Installed evidence: `evidence/installed-preservation-040.json`, `evidence/installed-native-consent-040.json`, `evidence/RELEASE-0.4.0-20261128.json`. A fresh Codex app-server discovered all 25 tools without a model turn. Existing chats can retain older schemas; the shared broker and local feedback fallback remain available.
+
+## Remaining boundaries
+
+- An actual enforced policy/access stop remains a stop. Supported recovery never suppresses consent or changes Windows/browser security settings.
+- A failed pure read can drain without replacing the connection. Explicit retirement of an irrecoverably stalled owned helper requires current epoch/incident/read-token proof, no conflicting leases or uncertain input, and verified helper exit. Chrome itself is preserved; replacement can still require consent.
+- If a native input issuer disappears before settlement, the supported runtime provides no verified adoption/command-status mechanism. `UNPROVEN_NATIVE_SETTLEMENT` preserves the receipt and blocks replay; elapsed time or a new screenshot is not cancellation evidence.
+- Desktop leases coordinate clients using this wrapper, not physical users or other native drivers. Native execution still depends on the installed supported runtime.
+- Feedback is local and sanitized. A model must report workflow limitations and ideas that never reached a tool. Logging is not automatic authority to deploy a suggestion.
+- These changes do not fix PC power loss, Windows login, ISP outages or the unresolved AC-restore hardware test. No such changes were made in this release.
+
+## Reproduce validation
+
+```powershell
+$env:WORKSTATION_OWNED_EDITOR = '1'
+$env:WORKSTATION_OWNED_AUDIT = '1'
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+node --test tests\test_desktop_recovery.mjs
+.\.venv\Scripts\python.exe tests\integration_recovery_browser.py
+.\.venv\Scripts\python.exe tests\integration_soak_owned.py
+```
+
+For native fixtures, follow `desktop/USAGE.md` and the installed supported computer-use skill. No automated command above operates the user's pages or restarts their applications.
+
+---
+
+# Historical XyFlow Browser 0.3.1 adoption review — November 27, 2026
 
 **Installed, connected and verified.** Running fingerprint: `2d0b7ef2a3afb7744569eb04ff7bb5fae6689234ecc814d04b278353f2d69f4b`. `CURRENT-RELEASE.json` and the installed evidence match; live status reports `product.release.latest_verified: true`. The central [updates and capabilities page](UPDATES.md) is linked from global Codex instructions, the repository instructions, README, tool catalog, new MCP instructions and runtime status for old adapters.
 

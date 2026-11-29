@@ -27,8 +27,8 @@ class AdoptionAdapterTests(unittest.IsolatedAsyncioTestCase):
         _, result = await self.result(client)
         self.assertEqual(result['product']['running_version'], '0.2.0')
         self.assertEqual(result['adapter']['version'], __version__)
-        self.assertEqual(result['adapter']['catalog_revision'], '0.3')
-        self.assertEqual(result['adapter']['tool_count'], 20)
+        self.assertEqual(result['adapter']['catalog_revision'], '0.4')
+        self.assertEqual(result['adapter']['tool_count'], 25)
         self.assertNotIn('adapter', original)
         self.assertEqual(client.calls, [('status', {})])
 

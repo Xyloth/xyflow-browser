@@ -363,18 +363,19 @@ class ControllerTests(unittest.TestCase):
         self.assertNotEqual(result["epoch"], context["expected_epoch"])
         self.assertEqual(self.click(context)["error"]["code"], "STALE_EPOCH")
 
-    def test_read_disconnection_reconnects_once(self):
+    def test_read_disconnection_requires_explicit_connection_review(self):
         self.backend.read_failures = [BrowserError("disconnected", "fixture")]
         result = self.call("list_pages")
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(self.backend.reconnections, 1)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["recovery"]["state"], "connection_review")
+        self.assertEqual(self.backend.reconnections, 0)
 
     def test_read_retries_are_bounded(self):
         self.backend.read_failures = [BrowserError("timeout", "fixture") for _ in range(3)]
         result = self.call("list_pages")
         self.assertFalse(result["ok"])
-        self.assertEqual(self.backend.reconnections, 1)
-        self.assertEqual(len(self.backend.read_failures), 1)
+        self.assertEqual(self.backend.reconnections, 0)
+        self.assertEqual(len(self.backend.read_failures), 2)
 
     def test_denial_read_is_never_retried(self):
         self.backend.read_failures = [BrowserError("access_denied", "fixture")]
@@ -686,7 +687,7 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNone(receipt["reconciliation"])
         self.assertEqual(self.call("status")["unresolved_actions"], 1)
 
-    def test_reused_page_id_after_restart_requires_client_report(self):
+    def test_reused_page_id_after_restart_cannot_clear_original_target_unknown(self):
         self.backend.execute_error = BrowserError("timeout", "fixture", True)
         original = self.click(self.context())["receipt"]
         self.core.close()
@@ -698,13 +699,13 @@ class ControllerTests(unittest.TestCase):
         params = {"request_id": "click-1", "observed_outcome": "succeeded", "page_id": 1,
                   "expected_epoch": observed["epoch"], "observation_token": observed["observation_token"]}
         denied = self.call("reconcile", {**params, "expect": {"text": "Submitted exactly once"}})
-        self.assertEqual(denied["error"]["code"], "RECONCILIATION_IDENTITY_UNPROVEN")
+        self.assertEqual(denied["error"]["code"], "RECONCILIATION_TARGET_MISMATCH")
         self.assertEqual(self.call("receipt", {"request_id": "click-1"})["receipt"]["target_id"], original["target_id"])
         self.assertEqual(self.call("status")["unresolved_actions"], 1)
         reported = self.call("reconcile", params)
-        self.assertTrue(reported["ok"])
-        self.assertFalse(reported["receipt"]["outcome_verified"])
-        self.assertEqual(reported["verification"], "client_reported_with_fresh_observation")
+        self.assertFalse(reported["ok"])
+        self.assertEqual(reported["error"]["code"], "RECONCILIATION_TARGET_MISMATCH")
+        self.assertIsNone(self.call("receipt", {"request_id": "click-1"})["receipt"]["reconciliation"])
 
     def test_same_target_after_restart_can_verify_changed_document(self):
         self.backend.execute_error = BrowserError("timeout", "fixture", True)

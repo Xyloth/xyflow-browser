@@ -29,7 +29,7 @@ class ErrorProvenanceTests(unittest.TestCase):
                 "expected_epoch": observation["epoch"], "observation_token": observation["observation_token"],
                 "request_id": "accepted-input", "target": {"role": "button", "name": "Submit"}}
 
-    def fail_reads(self, count=2, diagnostics=None):
+    def fail_reads(self, count=3, diagnostics=None):
         for _ in range(count):
             error = BrowserError("stale_snapshot", "arbitrary backend text is not exposed")
             error.diagnostics = diagnostics
@@ -58,7 +58,7 @@ class ErrorProvenanceTests(unittest.TestCase):
 
     def test_mutation_preflight_failure_has_no_receipt_or_input(self):
         params = self.context()
-        self.fail_reads()
+        self.fail_reads(count=2)
         result = self.call("click", params)
         self.assertFalse(result["dispatched"])
         self.assertFalse(result["input_acknowledged"])

@@ -1,0 +1,6 @@
+interface:
+  display_name: "XyFlow Recovery"
+  short_description: "Recover browser and desktop work with fresh evidence"
+  default_prompt: "Use $xyflow-recovery to diagnose this browser or desktop failure and continue the authorized task without repeating uncertain actions."
+policy:
+  allow_implicit_invocation: true

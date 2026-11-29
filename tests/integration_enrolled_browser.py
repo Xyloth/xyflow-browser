@@ -115,7 +115,7 @@ async def run(reconnect=False):
                         value=await session.call_tool('browser_'+name,args or {})
                         if value.isError:raise AssertionError('MCP tool error: '+name)
                         return value.structuredContent or json.loads(''.join(c.text for c in value.content if c.type=='text'))
-                    check('registered_adapter_exposes_20_tools',len((await session.list_tools()).tools)==20)
+                    check('registered_adapter_exposes_25_tools',len((await session.list_tools()).tools)==25)
                     async def connected_pages(label):
                         started=time.monotonic()
                         pages=await call('list_pages')

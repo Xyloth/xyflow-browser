@@ -18,6 +18,8 @@ import time
 from urllib.parse import urlsplit
 
 from .errors import BrowserError
+from . import __version__
+from .recovery import RecoveryJournal, RECOVERY_CODES, READ_RACES, digest as recovery_digest, plan as recovery_plan, classify as classify_failure
 
 
 class CoreError(Exception):
@@ -89,6 +91,9 @@ class Controller:
             self._observations = {}
             self._fingerprints = {}
             self._fingerprint_key = secrets.token_bytes(32)  # never persisted; not an access credential
+            self._recovery = RecoveryJournal(self._db, release=__version__)
+            self._recovery_fault = False
+            self._call_context = None
         except BaseException:
             if hasattr(self, "_db"):
                 self._db.close()
@@ -195,17 +200,20 @@ class Controller:
 
     def dispatch(self, method, params, client_id):
         with self._lock:
+            self._call_context = None
             try:
                 if self._closed:
                     raise CoreError("CLOSED", "The controller is closed.")
                 self._identifier(client_id, "client_id")
                 if not isinstance(params, dict) or not isinstance(method, str):
                     raise CoreError("INVALID_ARGUMENT", "A method name and parameter object are required.")
+                self._call_context = {"client": client_id, "method": method, "params": params,
+                                      "incidents": [], "automatic_read_retries": 0}
                 self._sync_epoch()
                 self._prune()
-                return self._dispatch(method, params, client_id)
+                result = self._dispatch(method, params, client_id)
             except CoreError as exc:
-                return {**self._error(exc.code, exc.message, exc.retryable, exc.ambiguous),
+                result = {**self._error(exc.code, exc.message, exc.retryable, exc.ambiguous),
                         **self._failure_context(method, exc)}
             except BrowserError as exc:
                 code = self._backend_code(exc)
@@ -216,11 +224,119 @@ class Controller:
                 diagnostics = self._safe_diagnostics(getattr(exc, "diagnostics", None))
                 if diagnostics:
                     result["error"]["diagnostics"] = diagnostics
-                return result
             except (ValueError, TypeError, KeyError, UnicodeError):
-                return self._error("INVALID_ARGUMENT", "The request could not be validated.")
+                result = self._error("INVALID_ARGUMENT", "The request could not be validated.")
             except Exception:
-                return self._error("INTERNAL_ERROR", "The controller encountered an internal error; no automatic retry was performed.")
+                result = self._error("INTERNAL_ERROR", "The controller encountered an internal error; no automatic retry was performed.")
+            try:
+                return self._recovery_result(result)
+            finally:
+                self._call_context = None
+
+    def _known_target(self, client, page_id):
+        lease = self._leases.get(page_id)
+        if lease:
+            return lease.get("target_id")
+        for observation in reversed(tuple(self._observations.values())):
+            if observation["client"] == client and observation["page_id"] == page_id and observation["epoch"] == self._epoch:
+                return observation.get("target_id")
+        return None
+
+    def _record_failure(self, code, *, observed_target=None, read_token=None):
+        context = self._call_context
+        if not context or self._recovery_fault:
+            return None
+        page_id = context["params"].get("page_id")
+        if type(page_id) is not int or page_id < 0:
+            page_id = None
+        try:
+            incident = self._recovery.failure(context["client"], context["method"], code, self._epoch,
+                                              page_id, observed_target or self._known_target(context["client"], page_id), context["params"].get("request_id"), read_token)
+            if incident["incident_id"] not in context["incidents"]:
+                context["incidents"].append(incident["incident_id"])
+            return incident
+        except sqlite3.Error:
+            self._recovery_fault = True
+            return None
+
+    def _recovery_fences(self, client, page_id=None, target_id=None):
+        query = "SELECT * FROM actions WHERE state IN ('prepared','in_flight','unknown') AND reconciliation IS NULL"
+        all_rows = self._db.execute(query).fetchall()
+        rows = [row for row in all_rows if page_id is None or
+                (target_id and row["target_id"] == target_id) or (row["target_id"] is None and row["page_id"] == page_id)
+                or (not target_id and row["page_id"] == page_id)]
+        own = [self._receipt(row) for row in rows if row["client_id"] == client]
+        return {"own_unresolved": own[:20], "other_unresolved_count": sum(row["client_id"] != client for row in rows),
+                "global_unresolved_count": len(all_rows), "active_leases": len(self._leases),
+                "other_lease": any(lease["client"] != client and (page_id is None or number == page_id)
+                                    for number, lease in self._leases.items()),
+                "paused": self._paused, "journal_available": not self._journal_fault}
+
+    def _incident_plan(self, client, incident=None, page_id=None):
+        page_id = incident["page_id"] if incident else page_id
+        target = incident["target_id"] if incident else self._known_target(client, page_id)
+        scope = incident["scope_digest"] if incident else self._recovery.scope(self._epoch, page_id, target)
+        result = recovery_plan(incident, epoch=self._epoch, fences=self._recovery_fences(client, page_id, target),
+                               budget=self._recovery.budget(client, scope))
+        if incident:
+            result["incident"] = self._recovery.public(incident)
+        return result
+
+    def _recovery_result(self, result):
+        """Attach useful evidence without allowing optional diagnostics to mask input outcomes."""
+        context = self._call_context
+        if not context or self._closed or context["method"] in {"recovery_status", "recovery_plan"}:
+            return result
+        try:
+            if not result.get("ok"):
+                code = result.get("error", {}).get("code") or result.get("receipt", {}).get("error_code") or "BACKEND_ERROR"
+                incident = self._record_failure(code, read_token=result.get("error", {}).get("diagnostics", {}).get("read_token"))
+                if incident:
+                    result["recovery"] = self._incident_plan(context["client"], incident)
+                    result["recovery"]["automatic_read_retries_this_call"] = context["automatic_read_retries"]
+                    if isinstance(result.get("error"), dict):
+                        result["error"]["category"] = classify_failure(code).category
+                else:
+                    result["recovery"] = {"available": False, "durable": False, "automatic_replay_allowed": False}
+            elif context["method"] in {"reconcile", "reconcile_closed"}:
+                receipt = result.get("receipt", {})
+                if receipt.get("request_id"):
+                    self._recovery.resolve_action(context["client"], receipt["request_id"], verified=receipt.get("outcome_verified") is True)
+            elif context["method"] in {"observe", "screenshot", "list_pages", "acquire", "renew"}:
+                page_id = context["params"].get("page_id")
+                target = self._known_target(context["client"], page_id)
+                # An initially unbound read may have acquired a stable identity;
+                # resolve its old scope as well as the now-known stable target.
+                resolved = self._recovery.resolve_reads(context["client"], context["method"], self._epoch, page_id)
+                if target:
+                    resolved += self._recovery.resolve_reads(context["client"], context["method"], self._epoch, page_id, target)
+                if context["incidents"] or resolved:
+                    result["recovery"] = {"state": "fresh_read_succeeded", "automatic_read_retries_this_call": context["automatic_read_retries"],
+                                          "incident_ids": context["incidents"], "resolved_read_incidents": resolved,
+                                          "prior_action_outcome": "not_inferred", "automatic_replay_allowed": False}
+            elif result.get("observation_error"):
+                incident = self._record_failure(result["observation_error"]["code"])
+                if incident:
+                    result["recovery"] = self._incident_plan(context["client"], incident)
+            if result.get("ok") and context["method"] == "observe":
+                coverage = result.get("page", {}).get("accessibility_coverage", {})
+                if coverage.get("state") == "partial":
+                    incident = self._record_failure("PARTIAL_OBSERVATION", observed_target=result["page"].get("target_id"))
+                    result["observation_warning"] = {"code": "PARTIAL_OBSERVATION", "usable_evidence": True,
+                                                     "complete_page_content": False, "automatic_reload_allowed": False}
+                    if incident:
+                        result["recovery"] = self._incident_plan(context["client"], incident)
+                elif coverage.get("state") == "complete":
+                    resolved = self._recovery.resolve_coverage(context["client"], self._epoch,
+                        context["params"].get("page_id"), result["page"].get("target_id"))
+                    if resolved:
+                        result.setdefault("recovery", {"state": "fresh_read_succeeded", "automatic_read_retries_this_call": 0,
+                            "prior_action_outcome": "not_inferred", "automatic_replay_allowed": False})["resolved_coverage_incidents"] = resolved
+            return result
+        except sqlite3.Error:
+            self._recovery_fault = True
+            result["recovery"] = {"available": False, "durable": False, "automatic_replay_allowed": False}
+            return result
 
     @staticmethod
     def _failure_context(method, error=None):
@@ -254,10 +370,46 @@ class Controller:
             item = value.get(key)
             if isinstance(item, str) and re.fullmatch(r"[a-z0-9_:-]{1,96}", item):
                 result[key] = item
-        for key in ("frame_count", "before_frame_count", "after_frame_count", "missing_context_count", "url_mismatch_count", "frame_coverage_count"):
+        for key in ("frame_count", "before_frame_count", "after_frame_count", "missing_context_count", "url_mismatch_count", "frame_coverage_count", "retry_after_ms", "pending_read_count", "oldest_pending_ms", "late_responses_drained"):
             item = value.get(key)
-            if type(item) is int and 0 <= item <= 10000:
+            maximum = 3600000 if key in {"retry_after_ms", "oldest_pending_ms"} else 10000
+            if type(item) is int and 0 <= item <= maximum:
                 result[key] = item
+        for key in ("transport_preserved", "pending_read", "retry_safe", "owned_helper_exit_verified"):
+            if type(value.get(key)) is bool:
+                result[key] = value[key]
+        read_token = value.get("read_token")
+        if isinstance(read_token, str) and re.fullmatch(r"[a-f0-9]{64}", read_token):
+            result["read_token"] = read_token
+        return result
+
+    @staticmethod
+    def _safe_coverage(value):
+        """Forward bounded frame-coverage facts, never invent visibility evidence."""
+        if not isinstance(value, dict):
+            return None
+        state = value.get("state")
+        result = {"scope": "frame_document_roots", "state": state if state in {"complete", "partial", "unknown"} else "unknown",
+                  "full_text_guaranteed": False, "visibility_guaranteed": False}
+        for key in ("authoritative_frame_count", "mapped_frame_count", "missing_frame_count", "snapshot_node_count",
+                    "snapshot_uid_count", "snapshot_document_count", "unmapped_node_count"):
+            if type(value.get(key)) is int and 0 <= value[key] <= 10000:
+                result[key] = value[key]
+        reason = value.get("reason")
+        if isinstance(reason, str) and re.fullmatch(r"[a-z_]{1,80}", reason):
+            result["reason"] = reason
+        frames = value.get("frames")
+        if isinstance(frames, list):
+            result["frames"] = []
+            for frame in frames[:64]:
+                if not isinstance(frame, dict) or not re.fullmatch(r"[a-f0-9]{64}", str(frame.get("frame_id", ""))):
+                    continue
+                if type(frame.get("document_present")) is not bool or type(frame.get("snapshot_node_count")) is not int or not 0 <= frame["snapshot_node_count"] <= 10000:
+                    continue
+                result["frames"].append({"frame_id": frame["frame_id"], "document_present": frame["document_present"],
+                                         "snapshot_node_count": frame["snapshot_node_count"],
+                                         "reason": "document_root_present" if frame["document_present"] else "document_root_not_in_snapshot"})
+            result["frame_details_truncated"] = len(frames) > 64
         return result
 
     @staticmethod
@@ -268,7 +420,7 @@ class Controller:
     @staticmethod
     def _backend_code(exc):
         value = str(getattr(exc, "code", "BACKEND_ERROR")).upper().replace("-", "_")
-        known = _DENIED | _RECOVERABLE | {"BACKEND_ERROR", "NOT_FOUND", "INVALID_ARGUMENT", "INVALID_URL",
+        known = _DENIED | _RECOVERABLE | RECOVERY_CODES | {"BACKEND_ERROR", "NOT_FOUND", "INVALID_ARGUMENT", "INVALID_URL",
                                         "AMBIGUOUS_TARGET", "UNSUPPORTED", "NOT_CONNECTED", "CANCELLED", "PAGE_MISSING",
                                         "NAVIGATION_FAILED", "INVALID_REQUEST", "PROTOCOL_ERROR"}
         return value if value in known else "BACKEND_ERROR"
@@ -279,6 +431,34 @@ class Controller:
         self._observations = {k: v for k, v in self._observations.items() if v["expires"] > now}
 
     def _dispatch(self, method, p, client):
+        if method in {"recovery_status", "recovery_plan"}:
+            allowed = {"page_id", "limit"} if method == "recovery_status" else {"page_id", "incident_id"}
+            self._schema(p, allowed)
+            page_id = self._page_id(p["page_id"]) if "page_id" in p else None
+            limit = p.get("limit", 10)
+            if type(limit) is not int or not 1 <= limit <= 50:
+                raise CoreError("INVALID_ARGUMENT", "Recovery history limit must be between 1 and 50.")
+            if method == "recovery_plan":
+                if "incident_id" in p:
+                    self._identifier(p["incident_id"], "incident_id")
+                    incident = self._recovery.get(client, p["incident_id"])
+                    if incident is None:
+                        raise CoreError("REQUEST_NOT_FOUND", "No recovery incident owned by this actor matches that identifier.")
+                    if page_id is not None and incident["page_id"] != page_id:
+                        raise CoreError("INVALID_ARGUMENT", "The incident does not belong to the requested page.")
+                else:
+                    rows = self._recovery.recent(client, page_id, 1)
+                    incident = rows[0] if rows else None
+                return {"ok": True, "epoch": self._epoch, "read_only": True, "plan": self._incident_plan(client, incident, page_id)}
+            rows = self._recovery.recent(client, page_id, limit)
+            return {"ok": True, "epoch": self._epoch, "read_only": True, "journal_available": not self._recovery_fault,
+                    "model_calls": 0, "incidents": [self._recovery.public(row) for row in rows],
+                    "fences": self._recovery_fences(client, page_id, self._known_target(client, page_id)),
+                    "limits": {"actor_incidents": self._recovery.MAX_PER_ACTOR, "total_incidents": self._recovery.MAX_INCIDENTS,
+                               "events_per_incident": self._recovery.MAX_EVENTS_PER_INCIDENT,
+                               "retry_window_seconds": self._recovery.WINDOW_SECONDS,
+                               "automatic_retries_per_actor_resource": self._recovery.ACTOR_RETRIES,
+                               "automatic_retries_per_shared_resource": self._recovery.RESOURCE_RETRIES}}
         if method == "status":
             self._schema(p, ())
             unresolved = self._db.execute("SELECT COUNT(*) FROM actions WHERE state IN ('prepared','in_flight','unknown') AND reconciliation IS NULL").fetchone()[0]
@@ -286,6 +466,9 @@ class Controller:
                                               "ORDER BY created DESC LIMIT 50", (client,)).fetchall()
             return {"ok": True, "epoch": self._epoch, "backend_epoch": self._backend_epoch,
                     "paused": self._paused, "journal_available": not self._journal_fault, "unresolved_actions": unresolved,
+                    "recovery": {"available": True, "journal_available": not self._recovery_fault,
+                                 "methods": ["recovery_status", "recovery_plan"], "automatic_reconnect": False,
+                                 "automatic_mutation_replay": False, "model_calls": 0},
                     "fingerprint_cache": {"entries": len(self._fingerprints), "capacity": self._fingerprint_capacity},
                     "unresolved_receipts": [self._receipt(row) for row in own_unresolved],
                     "leases": [{"page_id": k, "client_id": v["client"],
@@ -305,14 +488,103 @@ class Controller:
             pages = self._read(self.backend.list_pages)
             return {"ok": True, "epoch": self._epoch, "pages": pages}
         if method == "reconnect":
-            self._schema(p, ())
-            # Invalidates all prior handles even if reconnect itself fails.
-            self._sync_epoch(force=True)
-            try:
-                self.backend.reconnect()
-            finally:
+            self._schema(p, {"retire_stalled_read", "expected_epoch", "incident_id"})
+            retire = p.get("retire_stalled_read", False)
+            if type(retire) is not bool:
+                raise CoreError("INVALID_ARGUMENT", "retire_stalled_read must be a boolean.")
+            if retire:
+                if "expected_epoch" not in p or "incident_id" not in p:
+                    raise CoreError("INVALID_ARGUMENT", "Explicit stalled-read retirement requires expected_epoch and an owned incident_id.")
+                self._active()
+                self._check_epoch(p)
+                self._identifier(p["incident_id"], "incident_id")
+                incident = self._recovery.get(client, p["incident_id"])
+                if incident is None:
+                    raise CoreError("REQUEST_NOT_FOUND", "No owned incident matches this stalled-read retirement request.")
+                if (incident["error_code"] not in {"READ_TIMEOUT", "READ_STALLED"} or incident["state"] not in {"open", "exhausted"}
+                        or incident["epoch_digest"] != recovery_digest(self._epoch) or not incident.get("read_token")):
+                    raise CoreError("READ_RETIREMENT_NOT_PERMITTED", "The incident does not prove this actor observed an unresolved read in the current connection.")
+            elif "incident_id" in p:
+                raise CoreError("INVALID_ARGUMENT", "incident_id is only accepted for explicit stalled-read retirement.")
+            elif "expected_epoch" in p:
+                self._check_epoch(p)
+            if any(lease["client"] != client for lease in self._leases.values()):
+                raise CoreError("LEASE_BUSY", "Another actor holds a live lease. Wait for its release before replacing the shared connection.", retryable=True)
+            if self._db.execute("SELECT 1 FROM actions WHERE client_id<>? AND state IN ('prepared','in_flight','unknown') "
+                                "AND reconciliation IS NULL LIMIT 1", (client,)).fetchone():
+                raise CoreError("UNRESOLVED_ACTION", "Another actor has an uncertain action. Coordinate its reconciliation before replacing the shared connection.", ambiguous=True)
+            if retire and self._db.execute("SELECT 1 FROM actions WHERE state IN ('prepared','in_flight','unknown') AND reconciliation IS NULL LIMIT 1").fetchone():
+                raise CoreError("UNRESOLVED_ACTION", "Read-helper retirement cannot proceed while any actor has uncertain or in-flight browser input.", ambiguous=True)
+            health = None
+            prior_notice = None
+            if hasattr(self.backend, "connection_status"):
+                # Reads can outlive the caller's deadline without a page lease or
+                # mutation receipt. Never let another actor's reconnect destroy
+                # that pending handler or misrepresent its eventual result.
+                status = self.backend.connection_status()  # non-starting status only
+                health = status.get("read_recovery") if isinstance(status, dict) else None
+                if not isinstance(health, dict) or health.get("state") not in {"ready", "draining", "stalled", "fatal", "not_started"}:
+                    raise CoreError("PROTOCOL_ERROR", "The pending-read status could not be established before reconnect.")
+                pending = health.get("pending_read_count")
+                outstanding = health.get("outstanding_request_count", 0 if health.get("state") == "not_started" else None)
+                if type(pending) is not int or pending < 0 or type(outstanding) is not int or outstanding < 0:
+                    raise CoreError("PROTOCOL_ERROR", "The pending-read status was invalid; reconnect was not attempted.")
+                notice = health.get("late_terminal_notice_pending", False)
+                if type(notice) is not bool:
+                    raise CoreError("PROTOCOL_ERROR", "The late-read notice status was invalid; reconnect was not attempted.")
+                if notice:
+                    late_code = str(health.get("last_late_code", "")).upper()
+                    if late_code not in _DENIED | {"CONSENT_REQUIRED", "DIALOG_OPEN", "CONNECTION_LOST"}:
+                        raise CoreError("PROTOCOL_ERROR", "An unresolved late-read notice must be inspected before reconnect.")
+                    if late_code != "CONNECTION_LOST" or retire:
+                        raise CoreError(late_code, "A late read returned a terminal notice that has not been surfaced. Preserve the current connection and inspect its exact stop; no reconnect was attempted.")
+                    prior_notice = late_code  # transport loss is not an access denial
+                if not retire and (health.get("state") in {"draining", "stalled"} or pending or (outstanding and health.get("state") != "fatal")):
+                    raise CoreError("READ_PENDING", "A shared read handler has not settled. Preserve this connection and inspect status before any replacement.")
+            if retire:
+                if not health or health.get("retirement_eligible") is not True or health.get("state") != "stalled":
+                    raise CoreError("READ_RETIREMENT_NOT_PERMITTED", "The backend has not proved that every pending handler is an eligible stalled pure read.")
+                read_token, retirement_token = health.get("read_token"), health.get("retirement_token")
+                if (not isinstance(read_token, str) or not isinstance(retirement_token, str)
+                        or not re.fullmatch(r"[a-f0-9]{64}", read_token) or not re.fullmatch(r"[a-f0-9]{64}", retirement_token)):
+                    raise CoreError("PROTOCOL_ERROR", "The backend did not provide bounded pending-read retirement identity.")
+                if not hmac.compare_digest(incident["read_token"], read_token):
+                    raise CoreError("READ_RETIREMENT_CHANGED", "The current pending read no longer matches the owned incident; no helper was replaced.")
+            else:
+                # Legacy explicit reconnect invalidates handles even on failure.
                 self._sync_epoch(force=True)
-            return {"ok": True, "epoch": self._epoch, "reconnected": True}
+            outcome = None
+            try:
+                outcome = self.backend.reconnect(retire_stalled_read=True, expected_read_token=retirement_token) if retire else self.backend.reconnect()
+            except BrowserError as error:
+                evidence = getattr(error, "diagnostics", {})
+                if retire and isinstance(evidence, dict) and evidence.get("owned_helper_exit_verified") is True and evidence.get("read_token") == incident["read_token"]:
+                    try:
+                        self._recovery.resolve_retired_read(client, incident["incident_id"])
+                    except sqlite3.Error:
+                        self._recovery_fault = True
+                    self._sync_epoch(force=True)
+                raise
+            finally:
+                self._sync_epoch(force=not retire)
+            response = {"ok": True, "epoch": self._epoch, "reconnected": True}
+            if retire:
+                if (not isinstance(outcome, dict) or outcome.get("retired_stalled_read") is not True
+                        or outcome.get("owned_helper_exit_verified") is not True or outcome.get("previous_read_token") != incident["read_token"]):
+                    raise CoreError("HELPER_RETIREMENT_UNCONFIRMED", "The backend did not return verified exit evidence for this exact read helper.")
+                self._sync_epoch(force=True)
+                response.update(epoch=self._epoch, retired_stalled_read=True, owned_helper_exit_verified=True,
+                                prior_read_token=incident["read_token"], chrome_close_requested=False,
+                                browser_consent_may_recur=True, automatic=False)
+                try:
+                    response["recovery_incident_resolution_recorded"] = self._recovery.resolve_retired_read(client, incident["incident_id"])
+                except sqlite3.Error:
+                    self._recovery_fault = True
+                    response["recovery_incident_resolution_recorded"] = False
+            if prior_notice:
+                response["prior_read_notice"] = prior_notice
+                self._record_failure(prior_notice)
+            return response
         if method == "observe":
             self._schema(p, {"page_id", "role", "name_contains", "output", "max_chars", "offset", "limit",
                              "subtree", "text_contains", "context_chars"}, {"page_id"})
@@ -475,17 +747,19 @@ class Controller:
         raise CoreError("UNKNOWN_METHOD", "The requested controller method is not supported.")
 
     def _read(self, fn, *, target_bound=False):
-        """Retry reads at most once, but never carry numeric IDs across epochs.
+        """Recover same-connection read races, never automatically reconnect.
 
-        A fresh page listing may be retried after reconnect. An observation,
-        screenshot, lease lookup or verification tied to an old numeric page
-        ID instead requires the caller to relist and bind its intended target.
+        Deadlines do not establish a stopped handler. Only synchronous typed
+        observation races may be repeated; pending requests and denials return
+        precise recovery evidence. Durable actor and shared-resource budgets
+        bound retries across calls, actors and broker restarts.
         """
         initial_epoch = self._epoch
         def check_target_epoch():
             if target_bound and self._epoch != initial_epoch:
                 raise CoreError("STALE_EPOCH", "The browser connection changed. Relist pages and rebind the intended target before reading or acting.", retryable=True)
-        for attempt in range(2):
+        max_attempts = 3 if self._call_context and self._call_context["method"] in {"observe", "list_pages", "screenshot"} else 2
+        for attempt in range(max_attempts):
             try:
                 value = fn()
                 self._sync_epoch()
@@ -495,19 +769,24 @@ class Controller:
                 self._sync_epoch()
                 check_target_epoch()
                 code = self._backend_code(exc)
-                if attempt or code not in _RECOVERABLE or code in _DENIED:
+                if code not in READ_RACES or attempt >= max_attempts - 1:
                     raise
-                # SESSION_CHANGED may mean a document raced the snapshot, or
-                # that the backend already reconnected. Neither needs another
-                # forced transport reconnect/consent prompt. Epoch checks above
-                # still forbid reusing a numeric target after a real reconnect.
-                if code not in {"STALE_ELEMENT", "STALE_SNAPSHOT", "SESSION_CHANGED"}:
-                    try:
-                        self.backend.reconnect()
-                    finally:
-                        self._sync_epoch(force=True)
-                    check_target_epoch()
+                if (target_bound and self._epoch != initial_epoch) or not self._reserve_read_retry(code):
+                    raise
         raise CoreError("BACKEND_ERROR", "The read could not be completed.")
+
+    def _reserve_read_retry(self, code):
+        incident = self._record_failure(code)
+        if not incident:
+            return False
+        try:
+            allowed = self._recovery.reserve_retry(self._call_context["client"], incident["incident_id"])
+            if allowed:
+                self._call_context["automatic_read_retries"] += 1
+            return allowed
+        except sqlite3.Error:
+            self._recovery_fault = True
+            return False
 
     @staticmethod
     def _bounded_observation(page, filters):
@@ -635,6 +914,9 @@ class Controller:
                       output=mode, matched_count=len(matched), returned_count=0, filtered=filtered,
                       truncated=False, snapshot_source=source_kind, frame_count=len(page.get("frames", [])),
                       offset=offset, offset_unit="characters" if mode == "snapshot" else "elements", next_offset=None)
+        coverage = Controller._safe_coverage(page.get("accessibility_coverage"))
+        if coverage is not None:
+            result["accessibility_coverage"] = coverage
         if text_match_count is not None:
             result["text_match_count"] = text_match_count
         metadata_truncated = result["url"] != page.get("url", "") or result["title"] != page.get("title", "")
@@ -811,7 +1093,8 @@ class Controller:
                 self._sync_epoch()
                 if self._epoch != initial_epoch:
                     raise CoreError("STALE_EPOCH", "The transport changed after input. Relist targets; do not repeat input.", ambiguous=True) from None
-                if attempt == 2 or self._backend_code(error) not in {"STALE_SNAPSHOT", "STALE_ELEMENT", "SESSION_CHANGED"}:
+                code = self._backend_code(error)
+                if attempt == 2 or code not in READ_RACES or not self._reserve_read_retry(code):
                     raise
         raise CoreError("POST_ACTION_OBSERVATION_UNAVAILABLE", "A stable destination observation is unavailable.", ambiguous=True)
 
@@ -999,26 +1282,30 @@ class Controller:
         page_id = self._page_id(p["page_id"])
         self._check_epoch(p)
         observation = self._check_observation(page_id, p, client)
-        if (row["page_id"] is not None and row["page_id"] != page_id
-                and (not row["target_id"] or row["target_id"] != observation.get("target_id"))):
-            raise CoreError("RECONCILIATION_TARGET_MISMATCH", "The observation belongs to a different page.")
+        if not row["target_id"] or not observation.get("target_id"):
+            raise CoreError("RECONCILIATION_IDENTITY_UNPROVEN", "The original stable target identity is unavailable; unrelated page evidence cannot clear this action's uncertainty.", ambiguous=True)
+        if row["target_id"] != observation["target_id"]:
+            raise CoreError("RECONCILIATION_TARGET_MISMATCH", "The observation belongs to a different stable browser target, even if its numeric page ID matches.", ambiguous=True)
         self._validate_expect(p.get("expect"))
         if (p.get("expect") or {}).get("tab_closed"):
             raise CoreError("INVALID_ARGUMENT", "Use reconcile_closed for target-closure evidence.")
         if row["reconciliation"] and row["reconciliation"] != p["observed_outcome"]:
             raise CoreError("RECONCILIATION_CONFLICT", "The recorded reconciliation cannot be silently changed.")
+        # The numeric handle can be recycled even during an observation's TTL.
+        # Refresh identity for client-reported outcomes too, before releasing an
+        # unknown-action fence; a cached token is not current target evidence.
+        fresh = self._read(lambda: self.backend.observe(page_id), target_bound=True)
+        self._check_epoch(p)
+        self._check_observation(page_id, p, client)
+        if fresh.get("target_id") != row["target_id"]:
+            raise CoreError("RECONCILIATION_TARGET_MISMATCH", "The current page no longer matches the original stable target.", ambiguous=True)
+        if (fresh.get("url") != observation["url"] or fresh.get("document_id") != observation.get("document_id")
+                or fresh.get("target_id") != observation.get("target_id")):
+            raise CoreError("PAGE_CHANGED", "The reconciliation page changed; observe it again.", retryable=True)
         verified = False
         if p.get("expect"):
             if p["observed_outcome"] != "succeeded":
                 raise CoreError("INVALID_ARGUMENT", "Automatic postcondition verification supports only a reported success.")
-            fresh = self._read(lambda: self.backend.observe(page_id), target_bound=True)
-            self._check_epoch(p)
-            self._check_observation(page_id, p, client)
-            if (fresh.get("url") != observation["url"] or fresh.get("document_id") != observation.get("document_id")
-                    or fresh.get("target_id") != observation.get("target_id")):
-                raise CoreError("PAGE_CHANGED", "The reconciliation page changed; observe it again.", retryable=True)
-            if not row["target_id"] or row["target_id"] != fresh.get("target_id"):
-                raise CoreError("RECONCILIATION_IDENTITY_UNPROVEN", "The original browser target cannot be matched. Omit expect only to record an explicit client-reported outcome.", ambiguous=True)
             expected = p["expect"]
             verified = ("url" not in expected or fresh.get("url") == expected["url"])
             verified = verified and ("text" not in expected or expected["text"] in fresh.get("snapshot", ""))

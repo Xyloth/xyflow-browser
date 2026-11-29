@@ -50,7 +50,7 @@ class FailureClassificationAudit(unittest.TestCase):
         self.assertEqual(classify_failure('Blocked by blocklist: https://example.test', True).code, "access_denied")
 
     def test_dialog_text_does_not_override_dialog_classification(self):
-        self.assertEqual(classify_failure('A dialog is open (confirm: Access denied).', True).code, "authentication_required")
+        self.assertEqual(classify_failure('A dialog is open (confirm: Access denied).', True).code, "dialog_open")
 
     def test_operation_timeout_does_not_require_new_consent(self):
         backend = GoogleBackend()
@@ -276,11 +276,11 @@ class RealOwnedControlAudit(unittest.TestCase):
     def test_js_dialog_stops_action_and_observation_without_auto_accept(self):
         with self.assertRaises(BrowserError) as ctx:
             self.backend.execute('click', self.page, {'uid': self.uid('button', 'Dialog fixture')})
-        self.assertEqual(ctx.exception.code, 'authentication_required')
+        self.assertEqual(ctx.exception.code, 'dialog_open')
         self.assertTrue(ctx.exception.ambiguous)
         with self.assertRaises(BrowserError) as observe_error:
             self.observation()
-        self.assertEqual(observe_error.exception.code, 'authentication_required')
+        self.assertEqual(observe_error.exception.code, 'dialog_open')
         # Isolated fixture cleanup via upstream tool. This is intentionally not
         # a capability exposed by the product API and handles no OS/auth dialog.
         self.backend._tool('handle_dialog', {'pageId': self.page, 'action': 'dismiss'}, mutation=True)

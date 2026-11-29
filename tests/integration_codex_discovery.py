@@ -80,7 +80,7 @@ def run():
         report.update(tool_names=names, tool_count=len(names),
             tools_error_present=bool(server.get('toolsError')),
             runtime_status=server.get('runtimeStatus'), server_info=server.get('serverInfo'))
-        assert len(names) == 20 and {'browser_status', 'browser_click', 'browser_press_key',
+        assert len(names) == 25 and {'browser_status', 'browser_click', 'browser_press_key',
                                   'browser_drag', 'browser_renew', 'browser_reconcile_closed'} <= set(names)
         tool_schemas = {name: data.get('inputSchema', {}) for name, data in server.get('tools', {}).items()}
         report['new_capability_tools_discovered'] = True

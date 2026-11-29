@@ -157,16 +157,18 @@ class CoreAuditTests(unittest.TestCase):
         self.backend.observe_failure = BrowserError('disconnected', 'synthetic transport failure')
         result = self.call('observe', {'page_id': 1})
         self.assertFalse(result['ok'], 'returned a different tab under a reused numeric ID')
-        self.assertEqual(result['error']['code'], 'STALE_EPOCH')
+        self.assertEqual(result['error']['code'], 'DISCONNECTED')
         self.assertEqual(self.backend.observed_ids, [1])
-        self.assertEqual(self.backend.reconnects, 1)
+        self.assertEqual(self.backend.reconnects, 0)
+        self.assertEqual(result['recovery']['state'], 'connection_review')
 
     def test_targeted_screenshot_does_not_capture_reassigned_page_after_reconnect(self):
         self.backend.renumber_on_reconnect = True
         self.backend.screenshot_failure = BrowserError('disconnected', 'synthetic transport failure')
         result = self.call('screenshot', {'page_id': 1})
         self.assertFalse(result['ok'])
-        self.assertEqual(result['error']['code'], 'STALE_EPOCH')
+        self.assertEqual(result['error']['code'], 'DISCONNECTED')
+        self.assertEqual(self.backend.reconnects, 0)
         self.assertEqual(self.backend.calls, [])
 
     def test_targeted_read_epoch_change_before_success_is_not_silently_accepted(self):
@@ -180,13 +182,18 @@ class CoreAuditTests(unittest.TestCase):
         self.backend.renumber_on_reconnect = True
         self.backend.list_failure = BrowserError('disconnected', 'synthetic')
         result = self.call('acquire', {'page_id': 1})
-        self.assertEqual(result['error']['code'], 'STALE_EPOCH')
+        self.assertEqual(result['error']['code'], 'DISCONNECTED')
+        self.assertEqual(self.backend.reconnects, 0)
         self.assertEqual(self.call('status')['leases'], [])
 
-    def test_listing_can_still_retry_and_show_remapped_pages(self):
+    def test_listing_can_show_remapped_pages_after_explicit_reconnect(self):
         self.backend.renumber_on_reconnect = True
         original = self.backend.pages[2]['url']
         self.backend.list_failure = BrowserError('disconnected', 'synthetic')
+        result = self.call('list_pages')
+        self.assertFalse(result['ok'])
+        self.assertEqual(self.backend.reconnects, 0)
+        self.assertTrue(self.call('reconnect')['ok'])
         result = self.call('list_pages')
         self.assertTrue(result['ok'])
         self.assertEqual(result['pages'][0]['url'], original)

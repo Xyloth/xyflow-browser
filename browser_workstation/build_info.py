@@ -12,7 +12,10 @@ _RELEASE_FIELDS = frozenset({"version", "production_source_sha256", "release_evi
 _TOOL_NAMES = tuple(sorted("browser_" + name for name in (
     "status", "list_pages", "observe", "open_page", "navigate", "click", "fill",
     "upload", "screenshot", "acquire", "renew", "release", "receipt", "reconcile",
-    "reconcile_closed", "pause", "resume", "reconnect", "press_key", "drag")))
+    "reconcile_closed", "pause", "resume", "reconnect", "press_key", "drag",
+    "recovery_status", "recovery_plan", "feedback_report", "feedback_list", "feedback_update")))
+# Public MCP spelling reads naturally; the wire method remains feedback_report.
+_TOOL_NAMES = tuple(sorted(name.replace("browser_feedback_report", "browser_report_feedback") for name in _TOOL_NAMES))
 _CAPABILITY_IDS = (
     "shared_broker", "leased_fenced_mutations", "durable_at_most_once_receipts",
     "keyboard_reorder", "accessible_element_drag", "lease_renewal",
@@ -20,6 +23,8 @@ _CAPABILITY_IDS = (
     "observed_uid_targets", "state_snapshot_v2", "selected_option_values",
     "document_write_editor_identity", "read_and_dispatch_provenance",
     "verified_release_status",
+    "typed_bounded_recovery", "late_read_transport_preservation",
+    "durable_failure_and_idea_log", "supported_native_recovery_skill",
 )
 
 
@@ -80,6 +85,8 @@ def release_status(root, startup_identity, running_version, build=None):
         'notes_path': str(root/'UPDATES.md'),
         'catalog_path': str(root/'TOOL-CATALOG.md'),
         'validation_path': str(root/'VALIDATION.md'),
+        'improvements_path': str(root/'IMPROVEMENTS.md'),
+        'recovery_design_path': str(root/'RECOVERY-DESIGN.md'),
         'release_pointer_path': str(root/'CURRENT-RELEASE.json'),
         'catalog_refresh': {
             'shared_broker_applies_to_existing_adapters': True,
@@ -145,6 +152,7 @@ def source_identity(root):
     root=Path(root)
     paths=sorted((root/'browser_workstation').glob('*.py'))
     paths += [root/'browser_workstation'/'backend-entry.mjs',root/'run_broker.py',root/'run_mcp.py']
+    paths += sorted((root/'desktop').glob('*.mjs'))
     digest=hashlib.sha256()
     for path in sorted(paths):
         digest.update(path.relative_to(root).as_posix().encode('utf-8')+b'\0')

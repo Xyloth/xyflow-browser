@@ -44,13 +44,21 @@ class ConsentConnectionGate {
         this.browser = browser;
         this.state = browser.connected ? 'connected' : 'failed';
         browser.once('disconnected', () => { this.state = 'failed'; });
-      }, () => { this.state = 'failed'; });
+      }, error => {
+        // Preserve an explicit denial instead of disguising it as a socket
+        // failure. Never forward the raw message (it may contain page data).
+        const message = String(error?.message ?? '').toLowerCase();
+        this.state = /access denied|permission denied|user rejected|consent denied|consent declined|policy denied|blocked by policy/.test(message)
+          ? 'denied' : 'failed';
+      });
     }
     return {state: this.state, attempt_count: this.attemptCount};
   }
   async requireConnected() {
     if (this.status().state !== 'connected') {
-      throw new Error('Authentication required: explicit browser connection approval or reconnect is required; no automatic retry.');
+      if (this.state === 'denied') throw new Error('Access denied: the browser rejected this connection; no automatic retry.');
+      if (this.state === 'pending') throw new Error('Consent required: the existing browser approval request is pending.');
+      throw new Error('Connection lost: explicit browser connection or reconnect is required; no automatic retry.');
     }
     return this.browser;
   }
@@ -84,13 +92,80 @@ server.server.server.setRequestHandler('workstation/connection_status', {
   result: zod.object({state: zod.string(), attempt_count: zod.number().int().nonnegative()}).strict(),
 }, async params => consentGate ? consentGate.status(params.start) : {state: 'not_applicable', attempt_count: 0});
 
+// BEGIN STATEFUL_READ_QUEUE
+// Snapshot response processing owns an upstream page queue until it completes.
+// Fixed identity/inventory reads must join the parent queue: they update page
+// inventory and consume reconnect notices and cannot run alongside a snapshot.
+// The status handler above deliberately does not acquire this queue or connect.
+// No Promise.race/cancellation is used here: a client deadline is not completion.
+async function queuedStatefulRead(context, read) {
+  const guard = await context.taskQueue.scheduleTask();
+  try {
+    return await read();
+  } finally {
+    guard[Symbol.dispose]();
+  }
+}
+
+async function settledReadBatch(items, read) {
+  // Promise.all rejects early and leaves sibling CDP reads running after queue
+  // release. Drain every already-started sibling before returning or throwing.
+  const replies = await Promise.allSettled(items.map(item => Promise.resolve().then(() => read(item))));
+  const failure = replies.find(reply => reply.status === 'rejected');
+  if (failure) throw failure.reason;
+  return replies.map(reply => reply.value);
+}
+// END STATEFUL_READ_QUEUE
+
+// BEGIN SNAPSHOT_COVERAGE
+function snapshotCoverage(page, frames) {
+  const snapshot = page.textSnapshot;
+  const base = {scope: 'frame_document_roots', authoritative_frame_count: frames.length,
+    state: 'unknown', reason: 'snapshot_unavailable', mapped_frame_count: 0,
+    missing_frame_count: frames.length, snapshot_node_count: 0, snapshot_uid_count: 0,
+    snapshot_document_count: 0, unmapped_node_count: 0, frames: [],
+    full_text_guaranteed: false, visibility_guaranteed: false};
+  if (!snapshot?.root) return base;
+  const stack = [snapshot.root];
+  const loaders = new Map();
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object' || ++base.snapshot_node_count > 10000) {
+      return {...base, snapshot_node_count: Math.min(base.snapshot_node_count, 10000),
+        state: 'unknown', reason: 'snapshot_coverage_limit', frames: []};
+    }
+    if (node.id) base.snapshot_uid_count++;
+    const document = node.role === 'RootWebArea' || node.role === 'WebArea';
+    if (document) base.snapshot_document_count++;
+    if (typeof node.loaderId === 'string' && node.loaderId) {
+      const counts = loaders.get(node.loaderId) ?? {nodes: 0, documents: 0};
+      counts.nodes++; if (document) counts.documents++;
+      loaders.set(node.loaderId, counts);
+    } else base.unmapped_node_count++;
+    if (Array.isArray(node.children)) stack.push(...node.children);
+  }
+  base.frames = frames.map(frame => {
+    const represented = loaders.get(frame.loader_id);
+    const hasDocument = Boolean(represented?.documents);
+    if (hasDocument) base.mapped_frame_count++;
+    return {frame_id: createHash('sha256').update(frame.frame_id).digest('hex'),
+      document_present: hasDocument, snapshot_node_count: represented?.nodes ?? 0,
+      reason: hasDocument ? 'document_root_present' : 'document_root_not_in_snapshot'};
+  });
+  base.missing_frame_count = frames.length - base.mapped_frame_count;
+  base.state = base.missing_frame_count ? 'partial' : 'complete';
+  base.reason = base.missing_frame_count ? 'frame_document_roots_missing' : 'frame_document_roots_represented';
+  return base;
+}
+// END SNAPSHOT_COVERAGE
+
 // Authoritative closed-target evidence. Never infer closure from a filtered
 // HTTP page list, a recycled page number, or a failed target query. This fixed
 // read-only method exposes no caller-selected CDP command or page expression.
 server.server.server.setRequestHandler('workstation/target_status', {
   params: zod.object({targetId: zod.string().regex(/^[0-9a-f]{64}$/)}).strict(),
   result: zod.object({ok: zod.boolean()}).passthrough(),
-}, async params => {
+}, async params => queuedStatefulRead(context, async () => {
   try {
     await context.ensureBrowser();
     if (context.consumeReconnectNotice()) return {ok: false, error: 'session_changed'};
@@ -126,7 +201,7 @@ server.server.server.setRequestHandler('workstation/target_status', {
   } catch {
     return {ok: false, error: 'identity_unavailable'};
   }
-});
+}));
 
 async function documentIdentity(params, boundPage = undefined) {
   if (!params || Object.keys(params).length !== 1 ||
@@ -196,7 +271,7 @@ async function documentIdentity(params, boundPage = undefined) {
         for (const child of tree.childFrames ?? []) visit(child, depth + 1);
       };
       for (let offset = 0; offset < clients.length; offset += 8) {
-        const replies = await Promise.all(clients.slice(offset, offset + 8).map(readClient));
+        const replies = await settledReadBatch(clients.slice(offset, offset + 8), readClient);
         for (const {tree, contexts} of replies) {
           visit(tree.frameTree);
           for (const item of contexts) {
@@ -247,10 +322,13 @@ async function documentIdentity(params, boundPage = undefined) {
     const targetId = createHash('sha256').update(page.targetId).digest('hex');
     page.throwIfDialogOpen();
     return {ok: true, page_id: params.pageId, document_id: documentId, target_id: targetId,
-            url: topFrame.url, frames, identity_source: 'cdp_all_frame_sessions_with_coverage_check'};
+            url: topFrame.url, frames, identity_source: 'cdp_all_frame_sessions_with_coverage_check',
+            snapshot_coverage: snapshotCoverage(page, frames)};
   } catch (error) {
     const message = String(error?.message ?? '').toLowerCase();
-    const code = message.includes('dialog') ? 'authentication_required' :
+    const code = message.includes('dialog') ? 'dialog_open' :
+      message.includes('access denied') ? 'access_denied' :
+      message.includes('consent required') ? 'consent_required' :
       message.includes('frame identity changed') ? 'stale_snapshot' :
       message.includes('page') && message.includes('not found') ? 'page_missing' : 'identity_unavailable';
     return {ok: false, error: code, diagnostics: {...diagnostics, reason: diagnostics.reason ?? code}};
@@ -260,7 +338,7 @@ async function documentIdentity(params, boundPage = undefined) {
 server.server.server.setRequestHandler('workstation/document_identity', {
   params: zod.object({pageId: zod.number().int().positive()}).strict(),
   result: zod.object({ok: zod.boolean()}).passthrough(),
-}, params => documentIdentity(params));
+}, params => queuedStatefulRead(context, () => documentIdentity(params)));
 
 const webKeys = ['Space', 'Enter', 'Escape', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft',
   'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown', 'Backspace', 'Delete'];

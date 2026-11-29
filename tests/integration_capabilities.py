@@ -70,7 +70,7 @@ async def run(enrolled=False):
                     return result.structuredContent or json.loads(''.join(c.text for c in result.content if c.type == 'text'))
                 inventory = await session.list_tools()
                 names = {tool.name for tool in inventory.tools}
-                check('mcp_catalog_has_20_tools', len(names) == 20)
+                check('mcp_catalog_has_25_tools', len(names) == 25)
                 check('new_capabilities_discovered', {'browser_press_key', 'browser_drag', 'browser_renew', 'browser_reconcile_closed'} <= names)
                 schemas = {tool.name: tool.inputSchema for tool in inventory.tools}
                 check('ttl_range_published', schemas['browser_acquire']['properties']['ttl'].get('minimum') == 1 and schemas['browser_acquire']['properties']['ttl'].get('maximum') == 120)

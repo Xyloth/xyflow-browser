@@ -123,8 +123,12 @@ def _loopback_origin(url: str) -> str:
 def classify_failure(text: str, mutation: bool) -> BrowserError:
     """Classify without returning raw backend text (which may contain secrets)."""
     t = text.lower()
-    if any(x in t for x in ("open dialog", "dialog is open", "dialog blocked", "authentication required")):
-        return BrowserError("authentication_required", "A browser dialog requires explicit handling; this backend will not dismiss it automatically.", ambiguous=mutation)
+    if any(x in t for x in ("open dialog", "dialog is open", "dialog blocked")):
+        return BrowserError("dialog_open", "A page dialog is open; inspect it through an authorized dialog capability. The connection is retained.", ambiguous=mutation)
+    if "consent required" in t:
+        return BrowserError("consent_required", "The existing Chrome connection approval is still pending; no additional attempt was started.", ambiguous=mutation)
+    if "authentication required" in t:
+        return BrowserError("authentication_required", "The requested operation requires authentication; the controller will not dismiss or bypass it.", ambiguous=mutation)
     if any(x in t for x in ("could not find option with text", 'require "true" or "false"')):
         return BrowserError("invalid_control_value", "The control does not accept this value; inspect its current choices and state.", ambiguous=mutation)
     if any(x in t for x in ("not allowed", "access denied", "cannot be scripted", "permission denied", "user rejected", "consent denied", "consent declined", "policy denied", "policy violation", "blocked by policy", "blocked by security", "blocked by blocklist", "denied by policy")):
@@ -146,23 +150,34 @@ def classify_failure(text: str, mutation: bool) -> BrowserError:
         return BrowserError("timeout", "The browser operation timed out; inspect the destination before repeating an action.", ambiguous=mutation)
     if "target closed" in t and not any(x in t for x in ("connection closed", "disconnected", "socket")):
         return BrowserError("target_closed", "The action target closed; inspect target identity and receipt before any further action.", ambiguous=mutation)
-    if any(x in t for x in ("connection closed", "session closed", "disconnected", "socket")):
-        return BrowserError("disconnected", "The browser connection was lost; reconcile any in-flight action before reconnecting.", ambiguous=mutation)
+    if any(x in t for x in ("connection closed", "connection lost", "session closed", "disconnected", "socket")):
+        return BrowserError("connection_lost", "The browser connection was lost; reconcile any in-flight action before reconnecting.", ambiguous=mutation)
     return BrowserError("backend_error", "The browser backend rejected or failed this operation; inspect current state.", ambiguous=mutation)
 
 
 class StdioRPC:
-    """Bounded newline JSON-RPC client. A timed-out connection becomes tainted.
+    """Single-flight stateful JSON-RPC with bounded, ID-bound late-read drain.
 
-    No request is retried. Unknown server-initiated requests are refused. A late
-    response cannot be mistaken for the next operation because IDs are unique.
+    A response deadline is not cancellation. Only fixed browser-read methods
+    retain their pending entry after a deadline; all subsequent state-sensitive
+    work is fenced until the original handler settles. A non-starting gate read
+    may run concurrently, with its own single pending slot. No input is replayed.
+    Writes, malformed protocol, EOF and ambiguous mutation deadlines are fatal.
     """
-    def __init__(self, command, *, env=None, cwd=None, timeout=30, process_factory=subprocess.Popen):
+    def __init__(self, command, *, env=None, cwd=None, timeout=30, process_factory=subprocess.Popen,
+                 read_grace=120):
         self.timeout = timeout
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
         self._pending = {}
         self._serial = 0
+        self._helper_instance = uuid.uuid4().hex
+        self._retiring = False
+        self.read_grace = max(.01, min(float(read_grace), 600))
+        self._late_responses_drained = 0
+        self._last_late_code = None
+        self._late_terminal_notice = None
+        self._failure_code = None
         self.tainted = False
         self.closed = False
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -171,24 +186,188 @@ class StdioRPC:
         self._reader = threading.Thread(target=self._read, daemon=True, name="browser-mcp-reader")
         self._reader.start()
 
+    @staticmethod
+    def _read_kind(method, params, mutation):
+        if mutation:
+            return None
+        if method == "workstation/connection_status" and params == {"start": False}:
+            return "status"
+        if method == "workstation/document_identity" and isinstance(params, dict) and set(params) == {"pageId"}:
+            return "read"
+        if method == "workstation/target_status" and isinstance(params, dict) and set(params) == {"targetId"}:
+            return "read"
+        if method == "tools/call" and isinstance(params, dict) and set(params) == {"name", "arguments"} and \
+                params.get("name") in {"list_pages", "take_snapshot", "take_screenshot"} and isinstance(params.get("arguments"), dict):
+            return "read"
+        return None
+
+    def _error(self, code, message, *, ambiguous=False, phase="transport", pending=False):
+        error = BrowserError(code, message, ambiguous=ambiguous)
+        error.diagnostics = {"phase": phase, "reason": code,
+                             "transport_preserved": not (self.tainted or self.closed),
+                             "pending_read": pending, "retry_safe": False,
+                             "retry_after_ms": 250 if pending else 0}
+        if pending:
+            with self._lock:
+                token = self._read_token_locked()
+                if token:
+                    error.diagnostics["read_token"] = token
+        return error
+
+    def _token_locked(self, entries):
+        if not entries:
+            return None
+        # No method arguments, target names, URLs or browser contents enter a
+        # correlation token. The process object's random lifetime binds it.
+        parts = [[number, pending["kind"]] for number, pending in entries]
+        return hashlib.sha256(json.dumps([self._helper_instance, parts], separators=(",", ":")).encode()).hexdigest()
+
+    def _read_token_locked(self):
+        entries = sorted((number, p) for number, p in self._pending.items() if p["kind"] == "read")
+        if not entries:
+            entries = sorted((number, p) for number, p in self._pending.items() if p["kind"] == "status")
+        return self._token_locked(entries)
+
+    def _retirement_locked(self, now):
+        entries = sorted(self._pending.items())
+        reason = None
+        if self.closed or self.tainted or self._retiring or self.process.poll() is not None:
+            reason = "transport_not_live"
+        elif self._late_terminal_notice is not None:
+            reason = "late_notice_pending"
+        elif not entries:
+            reason = "no_pending_read"
+        elif any(p["kind"] not in {"read", "status"} for _, p in entries):
+            reason = "non_read_pending"
+        elif any(not p["timed_out"] or p["delivered"] for _, p in entries):
+            reason = "caller_or_reply_pending"
+        elif any(now - p["started"] < self.read_grace for _, p in entries):
+            reason = "drain_grace_not_elapsed"
+        return {"retirement_eligible": reason is None,
+                "retirement_token": self._token_locked(entries) if reason is None else None,
+                "retirement_block_reason": reason,
+                "retirement_min_age_ms": round(self.read_grace * 1000)}
+
+    def _fatal(self, code):
+        with self._lock:
+            self.tainted = True
+            if self._failure_code is None:
+                self._failure_code = code
+
+    def health(self):
+        """Pure local state; never writes, starts a helper, or initiates consent."""
+        with self._lock:
+            now = time.monotonic()
+            reads = [p for p in self._pending.values() if p["kind"] and p["timed_out"]]
+            oldest = max((now - p["started"] for p in reads), default=0)
+            fatal = self.closed or self.tainted or self.process.poll() is not None
+            return {"state": "fatal" if fatal else ("stalled" if oldest >= self.read_grace else "draining") if reads else "ready",
+                    "pending_read_count": len(reads), "outstanding_request_count": len(self._pending),
+                    "oldest_pending_ms": round(oldest * 1000), "late_responses_drained": self._late_responses_drained,
+                    "failure_code": self._failure_code,
+                    "last_late_code": self._last_late_code,
+                    "late_terminal_notice_pending": self._late_terminal_notice is not None,
+                    "read_token": self._read_token_locked(),
+                    "automatic_reconnect_allowed": False,
+                    **self._retirement_locked(now)}
+
+    def retire_stalled_reads(self, expected_token):
+        """Explicitly retire only this owned helper after exact read-set checks.
+
+        This is not handler cancellation and never closes Chrome. The caller
+        must already have verified the actor incident, epoch and shared action
+        fences. We independently prove the helper lifetime and full pending set
+        are unchanged, prohibit further writes, and verify process exit before
+        permitting replacement. No old read or browser input is replayed.
+        """
+        if not isinstance(expected_token, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_token):
+            raise BrowserError("invalid_argument", "A current opaque retirement token is required.")
+        with self._lock:
+            status = self._retirement_locked(time.monotonic())
+            if self._late_terminal_notice is not None:
+                raise self._error(self._late_terminal_notice, "A late stop must be surfaced before any helper replacement.", phase="read_retirement")
+            if not status["retirement_eligible"]:
+                raise self._error("read_retirement_not_permitted", "The helper does not contain only settled-caller stalled reads past the drain grace; no replacement occurred.", phase="read_retirement", pending=bool(self._pending))
+            if status["retirement_token"] != expected_token:
+                raise self._error("read_retirement_changed", "The helper or pending read set changed. No helper was retired; inspect fresh status.", phase="read_retirement", pending=True)
+            previous_read_token = self._read_token_locked()
+            count = len(self._pending)
+            # The same lock guards request registration and reader delivery.
+            # Mark closed before terminating so no queued writer can send.
+            self._retiring = True
+            self.closed = True
+            exited = False
+            try:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=3)
+                exited = self.process.poll() is not None
+            except (OSError, subprocess.TimeoutExpired):
+                exited = self.process.poll() is not None
+            if not exited:
+                self.tainted = True
+                self._failure_code = "helper_retirement_unconfirmed"
+                error = self._error("helper_retirement_unconfirmed", "Owned helper exit could not be verified. No replacement was started; preserve the pending-read fence.", phase="read_retirement", pending=True)
+                error.diagnostics["owned_helper_exit_verified"] = False
+                raise error
+            self._failure_code = "retired_stalled_reads"
+        # The reader can now finish its finally block; no process termination
+        # request is sent to the browser or to any unrelated process.
+        self._reader.join(timeout=1)
+        for pipe in (self.process.stdin, self.process.stdout):
+            try:
+                pipe.close()
+            except (OSError, ValueError):
+                pass
+        return {"retired_stalled_read": True, "owned_helper_exit_verified": True,
+                "previous_read_token": previous_read_token, "retired_read_count": count,
+                "input_replayed": False, "browser_close_requested": False}
+
+    def assert_available(self, *, status=False):
+        """Fence dispatch without touching the wire. One operation + one status maximum."""
+        with self._lock:
+            if self.closed or self.tainted or self.process.poll() is not None:
+                raise self._error(self._failure_code or "connection_lost", "The backend transport is unavailable; reconcile before an explicit reconnect.")
+            if not status and self._late_terminal_notice is not None:
+                # Surface a previously timed-out read's final terminal result
+                # before accepting further work. Status is non-consuming. This
+                # one-shot notice is not a new attempt at the denied operation.
+                code = self._late_terminal_notice
+                self._late_terminal_notice = None
+                raise self._error(code, "The earlier timed-out read completed with this terminal result. No new operation was dispatched; inspect the failure before choosing another authorized step.", phase="late_read_result")
+            blocking = [p for p in self._pending.values() if (p["kind"] == "status") == status]
+            if blocking:
+                stalled = any(p["timed_out"] and time.monotonic() - p["started"] >= self.read_grace for p in blocking)
+                raise self._error("read_stalled" if stalled else "read_pending",
+                                  "The earlier handler has not settled. No additional operation was dispatched; inspect transport health and wait for its late response.",
+                                  phase="read_drain", pending=True)
+
     def _read(self):
         try:
             while True:
                 line = self.process.stdout.readline(MAX_FRAME + 1)
                 if not line:
+                    if not self.closed:
+                        self._fatal("connection_lost")
                     break
                 if len(line) > MAX_FRAME or not line.endswith(b"\n"):
-                    self.tainted = True
+                    self._fatal("protocol_error")
                     break
                 try:
                     payload = json.loads(line)
                 except (UnicodeDecodeError, json.JSONDecodeError):
-                    self.tainted = True
+                    self._fatal("protocol_error")
                     break
                 if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
-                    self.tainted = True
+                    self._fatal("protocol_error")
                     break
                 if "method" in payload:
+                    if not isinstance(payload["method"], str) or "result" in payload or "error" in payload:
+                        self._fatal("protocol_error")
+                        break
                     if "id" in payload:
                         # The backend has no authority to enroll permissions or execute host calls.
                         self._send({"jsonrpc": "2.0", "id": payload["id"],
@@ -196,22 +375,43 @@ class StdioRPC:
                     continue
                 if type(payload.get("id")) is not int or payload["id"] < 1 or \
                         ("result" in payload) == ("error" in payload):
-                    self.tainted = True
+                    self._fatal("protocol_error")
+                    break
+                if "error" in payload and (not isinstance(payload["error"], dict) or
+                        type(payload["error"].get("code")) is not int or not isinstance(payload["error"].get("message"), str)):
+                    self._fatal("protocol_error")
                     break
                 with self._lock:
-                    waiter = self._pending.get(payload.get("id"))
-                if waiter:
-                    try:
-                        waiter.put_nowait(payload)
-                    except queue.Full:
-                        self.tainted = True
+                    pending = self._pending.get(payload["id"])
+                    if not pending or pending["delivered"]:
+                        self._fatal("protocol_error")
                         break
-        except (OSError, ValueError):
-            pass
+                    if pending["timed_out"]:
+                        # Consume exactly the late reply for this request ID.
+                        # No payload, screenshot, page text or error is retained.
+                        self._pending.pop(payload["id"])
+                        self._late_responses_drained += 1
+                        self._last_late_code = "completed_read_discarded"
+                        if "error" in payload:
+                            self._last_late_code = classify_failure(json.dumps(payload["error"]), False).code
+                        elif isinstance(payload["result"], dict) and payload["result"].get("isError"):
+                            self._last_late_code = classify_failure(json.dumps(payload["result"].get("content", [])), False).code
+                        if self._last_late_code in {"access_denied", "authentication_required", "consent_required", "dialog_open", "connection_lost"}:
+                            self._late_terminal_notice = self._last_late_code
+                        continue
+                    pending["delivered"] = True
+                    try:
+                        pending["waiter"].put_nowait(payload)
+                    except queue.Full:
+                        self._fatal("protocol_error")
+                        break
+        except (OSError, ValueError, BrowserError):
+            if not self.closed:
+                self._fatal("connection_lost")
         finally:
             self.closed = True
             with self._lock:
-                waiters = list(self._pending.values())
+                waiters = [p["waiter"] for p in self._pending.values()]
             for waiter in waiters:
                 try:
                     waiter.put_nowait(_EOF)
@@ -224,7 +424,7 @@ class StdioRPC:
             raise BrowserError("invalid_request", "The browser request exceeds the size limit.")
         with self._lock:
             if self.closed or self.tainted or self.process.poll() is not None:
-                raise BrowserError("disconnected", "The browser backend connection is not usable.")
+                raise self._error(self._failure_code or "connection_lost", "The browser backend connection is not usable.")
         finished = threading.Event()
         outcome = {}
         def write_frame():
@@ -242,56 +442,75 @@ class StdioRPC:
                 finished.set()
         threading.Thread(target=write_frame, daemon=True, name="browser-mcp-writer").start()
         if not finished.wait(self.timeout):
-            self.tainted = True
+            self._fatal("transport_write_failed")
             # Terminate only the owned helper process to release a blocked pipe;
             # it is attached to Chrome and does not own the user's browser.
             try:
                 self.process.terminate()
             except OSError:
                 pass
-            raise BrowserError("timeout", "The backend stopped consuming input; its transport was stopped without restarting the browser.", ambiguous=True)
+            raise self._error("transport_write_failed", "The backend stopped consuming input; its transport was stopped without restarting the browser.", ambiguous=True, phase="write")
         if outcome.get("failed"):
-            self.tainted = True
-            raise BrowserError("disconnected", "The browser backend connection closed during transmission.", ambiguous=True)
+            self._fatal("transport_write_failed")
+            raise self._error("transport_write_failed", "The browser backend connection closed during transmission.", ambiguous=True, phase="write")
 
     def notify(self, method, params=None):
         self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
     def request(self, method, params=None, *, mutation=False, timeout=None, preserve_connection_on_timeout=False):
-        if preserve_connection_on_timeout and (mutation or method != "workstation/connection_status" or params != {"start": False}):
-            raise BrowserError("invalid_request", "Only non-starting connection status reads may preserve a transport after a response timeout.")
+        params = params or {}
+        kind = self._read_kind(method, params, mutation)
+        if preserve_connection_on_timeout and not kind:
+            raise BrowserError("invalid_request", "Only allowlisted browser reads and non-starting connection status may preserve a timed-out transport.")
+        deadline = self.timeout if timeout is None else timeout
+        if not isinstance(deadline, (int, float)) or isinstance(deadline, bool) or not 0 < deadline <= 600:
+            raise BrowserError("invalid_request", "The request deadline must be positive and at most 600 seconds.")
         waiter = queue.Queue(maxsize=1)
         with self._lock:
+            self.assert_available(status=kind == "status")
             self._serial += 1
             request_id = self._serial
-            self._pending[request_id] = waiter
+            pending = {"waiter": waiter, "kind": kind, "timed_out": False,
+                       "delivered": False, "started": time.monotonic()}
+            self._pending[request_id] = pending
         sent = False
         try:
-            self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}})
+            self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
             sent = True
             try:
-                reply = waiter.get(timeout=timeout or self.timeout)
+                reply = waiter.get(timeout=deadline)
             except queue.Empty:
-                if not preserve_connection_on_timeout:
-                    self.tainted = True
-                raise BrowserError("timeout", "The backend response deadline expired; the connection requires reconciliation and reconnect.", ambiguous=mutation) from None
+                with self._lock:
+                    # Close the timeout/delivery race while the reader uses the
+                    # same lock. Never abandon an already-arrived final reply.
+                    try:
+                        reply = waiter.get_nowait()
+                    except queue.Empty:
+                        if kind:
+                            pending["timed_out"] = True
+                            raise self._error("read_timeout", "The read deadline expired. Its original request is draining on the existing connection; no input was replayed.",
+                                              phase="read_wait", pending=True) from None
+                        self._fatal("transport_timeout")
+                        raise self._error("transport_timeout", "The operation response deadline expired; its outcome requires reconciliation before an explicit reconnect.",
+                                          ambiguous=mutation, phase="response_wait") from None
             if reply is _EOF:
-                raise BrowserError("disconnected", "The backend exited before returning a result.", ambiguous=mutation)
+                raise self._error(self._failure_code or "connection_lost", "The backend exited before returning a result.", ambiguous=mutation)
             if "error" in reply:
                 raise classify_failure(json.dumps(reply["error"]), mutation)
             if "result" not in reply:
-                self.tainted = True
+                self._fatal("protocol_error")
                 raise BrowserError("protocol_error", "The backend response did not include a result.", ambiguous=mutation)
             return reply["result"]
         except BrowserError as exc:
-            if sent and mutation and exc.code in ("disconnected", "protocol_error"):
+            if sent and mutation and exc.code in ("disconnected", "connection_lost", "protocol_error", "transport_write_failed"):
                 exc.ambiguous = True
             if not mutation:
                 exc.ambiguous = False
             raise
         finally:
             with self._lock:
-                self._pending.pop(request_id, None)
+                if not pending["timed_out"]:
+                    self._pending.pop(request_id, None)
 
     def close(self):
         self.closed = True
@@ -350,6 +569,52 @@ def snapshot_view(tree):
             raise BrowserError("protocol_error", "The page snapshot has invalid children.")
         stack.extend((child, depth + 1, uid or parent_uid) for child in reversed(children))
     return "\n".join(lines), elements
+
+
+def snapshot_coverage(identity, elements):
+    """Bounded frame-root coverage, never a claim of complete visible page text."""
+    frame_count = len(identity.get("frames", []))
+    raw = identity.get("snapshot_coverage")
+    fallback = {"state": "unknown", "scope": "frame_document_roots",
+                "reason": "coverage_metadata_unavailable", "authoritative_frame_count": frame_count,
+                "snapshot_uid_count": len(elements), "full_text_guaranteed": False,
+                "visibility_guaranteed": False, "frames": []}
+    if raw is None:
+        return fallback
+    counts = ("authoritative_frame_count", "mapped_frame_count", "missing_frame_count", "snapshot_node_count",
+              "snapshot_uid_count", "snapshot_document_count", "unmapped_node_count")
+    if (not isinstance(raw, dict) or raw.get("state") not in {"complete", "partial", "unknown"} or
+            raw.get("scope") != "frame_document_roots" or raw.get("full_text_guaranteed") is not False or
+            raw.get("visibility_guaranteed") is not False or
+            not isinstance(raw.get("reason"), str) or not re.fullmatch(r"[a-z_]{1,80}", raw["reason"]) or
+            any(type(raw.get(key)) is not int or not 0 <= raw[key] <= MAX_SNAPSHOT_NODES for key in counts) or
+            raw["authoritative_frame_count"] != frame_count or
+            raw["mapped_frame_count"] + raw["missing_frame_count"] != frame_count or
+            not isinstance(raw.get("frames"), list) or len(raw["frames"]) > frame_count):
+        raise BrowserError("protocol_error", "The snapshot frame coverage metadata is invalid.")
+    frames = []
+    seen = set()
+    authoritative_ids = {hashlib.sha256(frame["frame_id"].encode()).hexdigest()
+                         for frame in identity.get("frames", [])
+                         if isinstance(frame, dict) and isinstance(frame.get("frame_id"), str)}
+    for frame in raw["frames"]:
+        if (not isinstance(frame, dict) or not isinstance(frame.get("frame_id"), str) or
+                not re.fullmatch(r"[0-9a-f]{64}", frame["frame_id"]) or frame["frame_id"] in seen or frame["frame_id"] not in authoritative_ids or
+                type(frame.get("document_present")) is not bool or type(frame.get("snapshot_node_count")) is not int or
+                not 0 <= frame["snapshot_node_count"] <= MAX_SNAPSHOT_NODES or
+                frame.get("reason") not in {"document_root_present", "document_root_not_in_snapshot"} or
+                frame["document_present"] != (frame["reason"] == "document_root_present")):
+            raise BrowserError("protocol_error", "The snapshot per-frame coverage metadata is invalid.")
+        seen.add(frame["frame_id"])
+        frames.append({key: frame[key] for key in ("frame_id", "document_present", "snapshot_node_count", "reason")})
+    if raw["state"] != "unknown" and (len(frames) != frame_count or
+            sum(frame["document_present"] for frame in frames) != raw["mapped_frame_count"] or
+            (raw["state"] == "complete") != (raw["missing_frame_count"] == 0)):
+        raise BrowserError("protocol_error", "The snapshot coverage state contradicts its frame evidence.")
+    if raw["snapshot_uid_count"] != len(elements):
+        return {**fallback, "reason": "snapshot_changed_before_coverage"}
+    return {key: raw[key] for key in ("state", "scope", "reason", *counts,
+                                      "full_text_guaranteed", "visibility_guaranteed")} | {"frames": frames}
 
 
 class GoogleBackend:
@@ -437,7 +702,16 @@ class GoogleBackend:
                 enrollment = "not_enrolled"
         connected = self._rpc is not None and not self._rpc.closed and not self._rpc.tainted and self._rpc.process.poll() is None
         gate_fresh = False
-        if self.mode == "enrolled" and connected and self._connection_state != "reconnect_required":
+        local_health = self._rpc.health() if self._rpc is not None and hasattr(self._rpc, "health") else {}
+        # Status must not manufacture a younger gate handler while an older
+        # read drains. Otherwise frequent polling can repeatedly reset the
+        # all-pending-set retirement grace and make explicit recovery elusive.
+        # Retain cached gate provenance and use pure local health until every
+        # earlier handler has settled (or explicit proven retirement occurs).
+        gate_deferred = isinstance(local_health, dict) and (
+            local_health.get("state") in {"draining", "stalled"} or
+            type(local_health.get("outstanding_request_count")) is int and local_health["outstanding_request_count"] > 0)
+        if self.mode == "enrolled" and connected and self._connection_state != "reconnect_required" and not gate_deferred:
             try:
                 gate = self._rpc.request("workstation/connection_status", {"start": False},
                                          timeout=min(self.timeout, 2), preserve_connection_on_timeout=True)
@@ -445,7 +719,7 @@ class GoogleBackend:
                 gate_fresh = True
             except BrowserError:
                 # Status never starts/reconnects a helper and never retries.
-                # A late pure-status response is safe to discard by request ID.
+                # Late status responses are bounded and consumed by their ID.
                 pass
         connected = self._rpc is not None and not self._rpc.closed and not self._rpc.tainted and self._rpc.process.poll() is None
         browser_state = self._connection_state if self.mode == "enrolled" else "owned_test"
@@ -455,7 +729,10 @@ class GoogleBackend:
                 "browser_owned": self._browser is not None and self._browser.poll() is None,
                 "browser_connection": browser_state,
                 "connection_gate": {"state": {"awaiting_authorization": "pending", "reconnect_required": "failed"}.get(browser_state, browser_state),
-                                    "attempt_count": self._connection_attempt_count, "fresh": gate_fresh},
+                                    "attempt_count": self._connection_attempt_count, "fresh": gate_fresh,
+                                    "deferred_for_pending_handler": gate_deferred},
+                "read_recovery": self._rpc.health() if self._rpc is not None and hasattr(self._rpc, "health") else
+                    {"state": "not_started", "pending_read_count": 0, "automatic_reconnect_allowed": False},
                 "enrollment": enrollment}
 
     def _check_url(self, url):
@@ -562,28 +839,33 @@ class GoogleBackend:
         except Exception as error:
             self._rpc.close()
             self._rpc = None
-            if self.mode == "enrolled" and isinstance(error, BrowserError) and error.code in ("timeout", "disconnected"):
+            if self.mode == "enrolled" and isinstance(error, BrowserError) and error.code in ("timeout", "disconnected", "transport_timeout", "transport_write_failed", "connection_lost", "protocol_error"):
                 self._connection_state = "reconnect_required"
-                raise self._connection_required() from None
             raise
 
     def _connection_required(self, *, ambiguous=False):
         if self._connection_state == "awaiting_authorization":
             message = "Chrome's existing Allow request is still pending. Approve that request, then read again; this controller will reuse the same connection attempt."
+            code = "consent_required"
+        elif self._connection_state == "access_denied":
+            message = "Chrome explicitly denied the connection. No automatic retry, fallback, or additional approval request is permitted."
+            code = "access_denied"
         else:
             message = "The enrolled Chrome connection needs an explicit reconnect. No automatic reconnect or additional Allow request will be started."
-        return BrowserError("authentication_required", message, ambiguous=ambiguous)
+            code = "connection_lost"
+        return BrowserError(code, message, ambiguous=ambiguous)
 
     def _ensure_browser_connection(self):
         if self.mode != "enrolled":
             return
-        if self._connection_state == "reconnect_required":
+        if self._connection_state in {"reconnect_required", "access_denied"}:
             raise self._connection_required()
         try:
             result = self._rpc.request("workstation/connection_status", {"start": self._connection_state == "idle"})
-        except BrowserError:
-            self._connection_state = "reconnect_required"
-            raise self._connection_required() from None
+        except BrowserError as error:
+            if error.code not in {"read_timeout", "read_pending", "read_stalled"}:
+                self._connection_state = "reconnect_required"
+            raise
         self._record_connection_gate(result)
         if self._connection_state == "idle":
             self._connection_state = "reconnect_required"
@@ -593,22 +875,23 @@ class GoogleBackend:
     def _record_connection_gate(self, result):
         state = result.get("state") if isinstance(result, dict) else None
         count = result.get("attempt_count") if isinstance(result, dict) else None
-        if state not in ("idle", "pending", "connected", "failed") or type(count) is not int or count not in (0, 1) or \
+        if state not in ("idle", "pending", "connected", "failed", "denied") or type(count) is not int or count not in (0, 1) or \
                 (state == "idle" and count != 0) or (state != "idle" and count != 1):
             self._connection_state = "reconnect_required"
-            raise self._connection_required()
-        self._connection_state = {"pending": "awaiting_authorization", "failed": "reconnect_required"}.get(state, state)
+            raise BrowserError("protocol_error", "The connection gate returned an invalid state; no additional connection attempt was started.")
+        self._connection_state = {"pending": "awaiting_authorization", "failed": "reconnect_required", "denied": "access_denied"}.get(state, state)
         self._connection_attempt_count = count
 
     def _browser_request(self, method, params, *, mutation=False):
         self._start()
+        if hasattr(self._rpc, "assert_available"):
+            self._rpc.assert_available()
         self._ensure_browser_connection()
         try:
             return self._rpc.request(method, params, mutation=mutation)
         except BrowserError as error:
-            if self.mode == "enrolled" and error.code in ("timeout", "disconnected", "connection_unavailable"):
+            if self.mode == "enrolled" and error.code in ("timeout", "disconnected", "connection_unavailable", "connection_lost", "transport_timeout", "transport_write_failed", "protocol_error"):
                 self._connection_state = "reconnect_required"
-                raise self._connection_required(ambiguous=error.ambiguous) from None
             raise
 
     def _tool(self, name, arguments, *, mutation=False):
@@ -622,7 +905,7 @@ class GoogleBackend:
                 if wrapped["input_started"] or not wrapped["result"].get("isError"):
                     raise BrowserError("protocol_error", "The guarded input evidence is contradictory.", ambiguous=mutation)
                 code = wrapped.get("guard_error")
-                if code not in {"stale_snapshot", "session_changed", "page_missing", "identity_unavailable", "authentication_required", "access_denied"}:
+                if code not in {"stale_snapshot", "session_changed", "page_missing", "identity_unavailable", "authentication_required", "consent_required", "dialog_open", "access_denied"}:
                     raise BrowserError("protocol_error", "The guarded input failure classification is invalid.", ambiguous=mutation)
                 if code == "session_changed":
                     self.epoch = uuid.uuid4().hex
@@ -647,9 +930,8 @@ class GoogleBackend:
             error = classify_failure(text, mutation and not pre_input_failure)
             if error.code == "timeout":
                 raise BrowserError("operation_timeout", "The browser operation exceeded its deadline; inspect the page before deciding whether another action is needed.", ambiguous=error.ambiguous)
-            if self.mode == "enrolled" and error.code in ("disconnected", "connection_unavailable"):
+            if self.mode == "enrolled" and error.code in ("disconnected", "connection_unavailable", "connection_lost"):
                 self._connection_state = "reconnect_required"
-                raise self._connection_required(ambiguous=error.ambiguous)
             raise error
         structured = result.get("structuredContent", {})
         if not isinstance(structured, dict):
@@ -658,7 +940,7 @@ class GoogleBackend:
             self.epoch = uuid.uuid4().hex
             raise BrowserError("session_changed", "The browser reconnected and page identities changed; obtain a new page observation.", ambiguous=mutation)
         if isinstance(structured, dict) and structured.get("dialog"):
-            raise BrowserError("authentication_required", "A page dialog is open; no automatic dismissal is performed.", ambiguous=mutation)
+            raise BrowserError("dialog_open", "A page dialog is open; no automatic dismissal is performed.", ambiguous=mutation)
         return result
 
     def list_pages(self):
@@ -759,7 +1041,8 @@ class GoogleBackend:
             return {"page_id": page_id, "url": after["url"], "title": after["title"],
                     "snapshot": snapshot, "elements": elements, "epoch": self.epoch,
                     "document_id": last_identity["document_id"], "target_id": last_identity["target_id"],
-                    "frames": last_identity.get("frames", [])}
+                    "frames": last_identity.get("frames", []),
+                    "accessibility_coverage": snapshot_coverage(last_identity, elements)}
 
     def target_status(self, target_id):
         """Read a stable target's presence from complete live CDP inventory.
@@ -922,19 +1205,48 @@ class GoogleBackend:
                     "input_dispatched": True, "input_acknowledged": True,
                     "verification": "backend_acknowledged; application outcome requires observation"}
 
-    def reconnect(self):
+    def reconnect(self, *, retire_stalled_read=False, expected_read_token=None):
         with self._lock:
+            if type(retire_stalled_read) is not bool or (expected_read_token is not None and not retire_stalled_read):
+                raise BrowserError("invalid_argument", "Read retirement requires its explicit flag and current token.")
             old_epoch = self.epoch
             browser_preserved = self._browser is not None and self._browser.poll() is None
+            retirement = {}
+            prior_notice = None
+            if retire_stalled_read:
+                if self._rpc is None or not hasattr(self._rpc, "retire_stalled_reads"):
+                    raise BrowserError("read_retirement_not_permitted", "No owned stalled-read helper is available to retire.")
+                # Revalidate under the RPC's dispatch/reader lock, not merely
+                # against the earlier public health snapshot.
+                retirement = self._rpc.retire_stalled_reads(expected_read_token)
+                if retirement.get("owned_helper_exit_verified") is not True or self._rpc.process.poll() is None:
+                    raise BrowserError("helper_retirement_unconfirmed", "Owned helper exit was not proven; replacement was not started.")
             if self._rpc:
-                self._rpc.close()
+                if not retire_stalled_read:
+                    if hasattr(self._rpc, "health"):
+                        health = self._rpc.health()
+                        if health.get("late_terminal_notice_pending"):
+                            prior_notice = health.get("last_late_code")
+                            if prior_notice != "connection_lost":
+                                raise BrowserError(prior_notice or "protocol_error", "A late terminal read notice must be addressed without replacing its connection.")
+                        if health.get("state") != "fatal" and health.get("outstanding_request_count", 0):
+                            raise BrowserError("read_pending", "A pending handler still owns this connection; explicit read retirement requires independent preconditions.")
+                    self._rpc.close()
                 self._rpc = None
             self._connection_state = "idle"
             self._connection_attempt_count = 0
             self.epoch = uuid.uuid4().hex
-            self._start()
+            try:
+                self._start()
+            except BrowserError as error:
+                if retirement:
+                    error.diagnostics = {**getattr(error, "diagnostics", {}),
+                                         "phase": "helper_replacement", "owned_helper_exit_verified": True,
+                                         "read_token": retirement["previous_read_token"]}
+                raise
             return {"ok": True, "epoch": self.epoch, "previous_epoch": old_epoch,
-                    "owned_browser_preserved": browser_preserved, "mode": self.mode}
+                    "owned_browser_preserved": browser_preserved, "mode": self.mode,
+                    **retirement, **({"prior_read_notice": "CONNECTION_LOST"} if prior_notice else {})}
 
     def _close_owned_browser(self):
         if self._browser is not None:

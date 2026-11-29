@@ -29,7 +29,7 @@ async def run(require_latest):
             check('fresh_adapter_current_version', status.get('adapter', {}).get('version') == __version__)
             check('shared_broker_current_version', status.get('product', {}).get('running_version') == __version__)
             check('running_source_matches_current', status.get('build', {}).get('source_matches_startup') is True)
-            check('complete_catalog_matches_advertisement', set(tools) == set(status['product']['tool_names']) and len(tools) == 20)
+            check('complete_catalog_matches_advertisement', set(tools) == set(status['product']['tool_names']) and len(tools) == 25)
             schema = tools['browser_click'].inputSchema
             target = schema['$defs'][schema['properties']['target']['$ref'].rsplit('/', 1)[-1]]
             check('observed_uid_schema_present', 'uid' in target['properties'])
