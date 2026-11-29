@@ -49,7 +49,8 @@ class ReleaseStatusTests(unittest.TestCase):
         self.assertIn('observed_uid_targets', status['capability_ids'])
         self.assertIn('state_snapshot_v2', status['capability_ids'])
         self.assertIn('document_write_editor_identity', status['capability_ids'])
-        self.assertEqual(status['notes_path'], str(self.root/'UPDATES.md'))
+        # A short Windows TEMP alias and its full path identify the same root.
+        self.assertEqual(status['notes_path'], str(self.root.resolve()/'UPDATES.md'))
         self.assertTrue(status['catalog_refresh']['cached_tool_schemas_may_be_older'])
         self.assertFalse(status['catalog_refresh']['automatic_refresh_or_restart_performed'])
 

@@ -228,7 +228,9 @@ class BackendContractTests(unittest.TestCase):
         command = self.backend._command()
         self.assertIn("--experimental-structured-content", command)
         self.assertIn("--no-javascript-evaluation", command)
-        self.assertIn(f"--filesystem-root={self.root / 'allowed'}", command)
+        # Windows runners can expose TEMP through an 8.3 alias. The backend
+        # deliberately passes canonical roots, not the caller's path spelling.
+        self.assertIn(f"--filesystem-root={(self.root / 'allowed').resolve()}", command)
         self.assertNotIn("--allow-unrestricted-paths", command)
 
     def test_reconnect_preserves_owned_browser(self):

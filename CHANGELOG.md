@@ -10,6 +10,7 @@ Dates describe documented releases. Versions 0.1.0–0.4.0 were imported from pr
 - Add the public development journal, architecture and portfolio brief, reproduction demo, contribution guidance, license and third-party notices.
 - Add public packaging/validation automation and retain private state outside the distribution.
 - Preserve the 25-tool browser contracts; the optional desktop runtime remains supplied by its host.
+- Correct two test expectations exposed by fresh Windows runners using short temporary-directory aliases; canonical path checks remain enforced.
 
 See [current validation](VALIDATION.md) for executed checks and their exact scope.
 

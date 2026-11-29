@@ -145,3 +145,9 @@ Original archives remain preserved privately. Git imports sanitized snapshots an
 The public source fingerprint is an integrity comparison, not a digital signature or proof that a new user's Chrome is connected. Local connection evidence remains separate from release verification.
 
 That distinction is part of the project's standard: a record should say what was observed, what changed, and what remains unproven.
+
+### A clean machine challenged the tests
+
+The first public Windows CI run installed successfully on Python 3.12 and 3.13, then failed two assertions on each runner. The runner supplied a short temporary-directory alias while the controller returned the canonical full path. Both named the same directory. Local testing had not exposed that difference.
+
+The correction was in the tests: compare against the resolved path while retaining exact scope and identity checks. The application was not changed to accept arbitrary paths, and the failed CI record remains visible. This is why a clean-runner check matters even after a large local suite passes.
