@@ -5,3 +5,15 @@ __pycache__/
 state/
 test-results/
 *.log
+dist/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+.env
+.env.*
+!.env.example
+evidence/private/
+test-output/
+*.local.json
+*.tmp

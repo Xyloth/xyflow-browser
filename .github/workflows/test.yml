@@ -1,0 +1,57 @@
+name: Windows validation
+
+on:
+  push:
+    branches: [main, 'codex/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validation-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Python ${{ matrix.python }} / Windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.13']
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: Install into a fresh checkout without browser enrollment
+        run: ./Install.ps1 -PythonExe (Get-Command python.exe).Source
+      - name: Confirm runner Chrome for disposable-profile tests
+        run: |
+          $chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+          if (-not (Test-Path -LiteralPath $chrome)) { throw 'Chrome is missing; isolated browser tests must not silently skip.' }
+          (Get-Item -LiteralPath $chrome).VersionInfo.ProductVersion
+      - name: Python suite, including disposable Chrome fixtures
+        run: ./.venv/Scripts/python.exe scripts/run_validation.py --owned-chrome
+      - name: Native wrapper fixtures (no desktop input)
+        if: always()
+        run: python scripts/run_native_validation.py
+      - name: Publish count-only test reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: validation-windows-python-${{ matrix.python }}
+          path: |
+            test-results/python-validation.json
+            test-results/native-validation.json
+          if-no-files-found: warn
+          retention-days: 14
