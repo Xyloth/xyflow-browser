@@ -205,15 +205,60 @@ class Controller:
                 self._prune()
                 return self._dispatch(method, params, client_id)
             except CoreError as exc:
-                return {**self._error(exc.code, exc.message, exc.retryable, exc.ambiguous), "dispatched": False}
+                return {**self._error(exc.code, exc.message, exc.retryable, exc.ambiguous),
+                        **self._failure_context(method, exc)}
             except BrowserError as exc:
                 code = self._backend_code(exc)
-                return {**self._error(code, "The browser operation did not complete. Inspect connection status.",
-                                   code in _RECOVERABLE, bool(getattr(exc, "ambiguous", False))), "dispatched": False}
+                message = ("The page observation could not establish stable evidence. Reobserve; this read failure does not describe an earlier action's outcome."
+                           if method == "observe" else "The browser operation did not complete. Inspect its error stage and connection status.")
+                result = {**self._error(code, message, code in _RECOVERABLE, bool(getattr(exc, "ambiguous", False))),
+                          **self._failure_context(method, exc)}
+                diagnostics = self._safe_diagnostics(getattr(exc, "diagnostics", None))
+                if diagnostics:
+                    result["error"]["diagnostics"] = diagnostics
+                return result
             except (ValueError, TypeError, KeyError, UnicodeError):
                 return self._error("INVALID_ARGUMENT", "The request could not be validated.")
             except Exception:
                 return self._error("INTERNAL_ERROR", "The controller encountered an internal error; no automatic retry was performed.")
+
+    @staticmethod
+    def _failure_context(method, error=None):
+        # dispatched refers to this call only. A failed observe immediately
+        # after a click must never be read as proof that the click did nothing.
+        operation = method if isinstance(method, str) and method in _MUTATIONS | {"open_page", "observe", "acquire", "renew", "screenshot", "list_pages", "status", "receipt", "reconcile", "reconcile_closed", "pause", "resume", "release", "reconnect"} else "unknown"
+        if operation in _MUTATIONS | {"open_page"}:
+            dispatched = getattr(error, "dispatched", None)
+            acknowledged = getattr(error, "input_acknowledged", None)
+            if dispatched is True or bool(getattr(error, "ambiguous", False)):
+                # Errors can escape a mutation's own handler when recording its
+                # failed/uncertain completion also fails. Preserve known dispatch
+                # evidence; absence of that evidence is unknown, never preflight.
+                return {"operation": operation, "dispatched": True if dispatched is True else None,
+                        "input_acknowledged": acknowledged if type(acknowledged) is bool else None,
+                        "failure_stage": "journal_after_dispatch" if dispatched is True and getattr(error, "code", None) == "JOURNAL_UNAVAILABLE" else "uncertain",
+                        "automatic_replay_allowed": False, "next_action": "inspect_receipt_and_destination"}
+            return {"operation": operation, "dispatched": False, "failure_stage": "preflight",
+                    "input_acknowledged": False, "automatic_replay_allowed": False}
+        return {"operation": operation, "dispatched": False,
+                "failure_stage": "observation" if operation == "observe" else "read_or_control",
+                "prior_action_outcome": "not_evaluated", "automatic_replay_allowed": False,
+                "next_action": "inspect_prior_receipt_and_reobserve" if operation == "observe" else "inspect_error"}
+
+    @staticmethod
+    def _safe_diagnostics(value):
+        if not isinstance(value, dict):
+            return {}
+        result = {}
+        for key in ("reason", "phase"):
+            item = value.get(key)
+            if isinstance(item, str) and re.fullmatch(r"[a-z0-9_:-]{1,96}", item):
+                result[key] = item
+        for key in ("frame_count", "before_frame_count", "after_frame_count", "missing_context_count", "url_mismatch_count", "frame_coverage_count"):
+            item = value.get(key)
+            if type(item) is int and 0 <= item <= 10000:
+                result[key] = item
+        return result
 
     @staticmethod
     def _error(code, message, retryable=False, ambiguous=False):
@@ -282,16 +327,22 @@ class Controller:
                     raise CoreError("INVALID_ARGUMENT", f"{name} is outside its supported integer range.")
             page_id = self._page_id(p["page_id"])
             page = self._read(lambda: self.backend.observe(page_id), target_bound=True)
+            bounded = self._bounded_observation(page, p)
             token = secrets.token_urlsafe(24)
             self._observations[token] = {"client": client, "page_id": page_id, "epoch": self._epoch,
                                          "expires": self._clock() + self._observation_ttl,
                                          "url": page.get("url"), "document_id": page.get("document_id"),
-                                         "target_id": page.get("target_id")}
+                                         "target_id": page.get("target_id"),
+                                         # Only identifiers actually returned to this observer
+                                         # may disambiguate input. Retain no readable labels.
+                                         "targets": {element["uid"]: self._target_signature(element)
+                                                     for element in bounded.get("elements", [])
+                                                     if isinstance(element.get("uid"), str)}}
             if len(self._observations) > 256:
                 oldest = min(self._observations, key=lambda k: self._observations[k]["expires"])
                 del self._observations[oldest]
             return {"ok": True, "epoch": self._epoch, "observation_token": token,
-                    "page": self._bounded_observation(page, p)}
+                    "page": bounded}
         if method == "acquire":
             self._schema(p, {"page_id", "ttl"}, {"page_id"})
             self._active()
@@ -405,11 +456,12 @@ class Controller:
             elif method == "press_key":
                 args = {"key": p["key"]}
             elif method == "drag":
-                args = {"from_uid": self._resolve(fresh, p["source"]), "to_uid": self._resolve(fresh, p["target"])}
+                args = {"from_uid": self._resolve(fresh, p["source"], observation.get("targets")),
+                        "to_uid": self._resolve(fresh, p["target"], observation.get("targets"))}
                 if args["from_uid"] == args["to_uid"]:
                     raise CoreError("INVALID_ARGUMENT", "Drag source and destination must be different elements.")
             else:
-                args = {"uid": self._resolve(fresh, p["target"])}
+                args = {"uid": self._resolve(fresh, p["target"], observation.get("targets"))}
             if method in {"press_key", "drag"} or (p.get("expect") or {}).get("tab_closed"):
                 args.update(expected_target_id=fresh.get("target_id"), expected_document_id=fresh.get("document_id"))
             if (p.get("expect") or {}).get("tab_closed"):
@@ -471,15 +523,70 @@ class Controller:
             return len(encoded(value).encode("utf-8"))
         def bounded_text(value, budget):
             return value.encode("utf-8")[:budget].decode("utf-8", errors="ignore") if isinstance(value, str) else ""
+        def annotations(element):
+            states = []
+            for key in ("selected", "checked", "expanded", "disabled", "required"):
+                value = element.get(key)
+                if value is True:
+                    states.append(f"[{key}]")
+                elif value is False:
+                    states.append(f"[{key}=false]")
+                elif key == "checked" and value == "mixed":
+                    states.append("[checked=mixed]")
+            if "value" in element:
+                states.append(f'[value={json.dumps(element["value"], ensure_ascii=False)}]')
+            return " " + " ".join(states) if states else ""
         def line(element):
             depth = element.get("depth", 0)
             depth = depth if type(depth) is int and 0 <= depth <= 100 else 0
-            return f'{"  " * depth}uid={element.get("uid", "")} {element.get("role", "")} {json.dumps(element.get("name", ""), ensure_ascii=False)}'
+            return f'{"  " * depth}uid={element.get("uid", "")} {element.get("role", "")} {json.dumps(element.get("name", ""), ensure_ascii=False)}' + annotations(element)
+        def annotate_line(match):
+            element = by_uid.get(match[1])
+            if element is None:
+                return match[0]
+            # A raw text excerpt can be independent of the target list (for
+            # example a backend diagnostic). Never rewrite a coincidentally
+            # matching UID unless its visible role/name also match the node.
+            header = re.match(r"\s+([^\s]+)\s+(.*)", match[2])
+            if not header or header[1] != element.get("role"):
+                return match[0]
+            try:
+                name, _ = json.JSONDecoder().raw_decode(header[2])
+            except ValueError:
+                return match[0]
+            return line(element) if name == element.get("name") else match[0]
 
         mode = filters.get("output", "both")
         max_chars = filters.get("max_chars", 65536)
         offset, count = filters.get("offset", 0), filters.get("limit", 200)
-        elements = page.get("elements", [])
+        elements = []
+        # Displayed values are an allowlist, not arbitrary input contents. This
+        # also prevents a future backend field-value expansion leaking typed
+        # text/passwords through either structured or compact output.
+        for original in page.get("elements", []):
+            element = {key: value for key, value in original.items()
+                       if key not in {"value", "valuetext", "value_source"}}
+            if element.get("role") in {"slider", "progressbar", "meter", "scrollbar"}:
+                value = original.get("value")
+                if type(value) in (int, float) and float("-inf") < value < float("inf"):
+                    element.update(value=value, value_source="numeric_range")
+            elements.append(element)
+        by_uid = {element.get("uid"): element for element in elements if element.get("uid")}
+        selected_options = {}
+        for option in elements:
+            if option.get("role") != "option" or option.get("selected") is not True:
+                continue
+            ancestor, seen = option.get("parent_uid"), set()
+            while ancestor in by_uid and ancestor not in seen and len(seen) < 100:
+                seen.add(ancestor)
+                parent = by_uid[ancestor]
+                if parent.get("role") in {"combobox", "listbox"}:
+                    selected_options.setdefault(ancestor, []).append(option.get("name", ""))
+                    break
+                ancestor = parent.get("parent_uid")
+        for uid, labels in selected_options.items():
+            by_uid[uid].update(value=labels[0] if len(labels) == 1 else labels,
+                              value_source="selected_option_labels")
         selected = elements
         subtree = filters.get("subtree")
         if subtree is not None:
@@ -499,6 +606,9 @@ class Controller:
         filtered = bool(role is not None or name or subtree is not None or filters.get("text_contains"))
         raw = page.get("snapshot", "") if not (role is not None or name or subtree is not None) else "\n".join(map(line, matched))
         raw = raw if isinstance(raw, str) else ""
+        # Use the same sanitized node representation for full and filtered
+        # snapshots. Preserve non-node page text (including fake/test backends).
+        raw = re.sub(r"(?m)^[ \t]*uid=([A-Za-z0-9_.:-]+)([^\r\n]*)", annotate_line, raw)
         if mode == "snapshot":
             # Upstream element IDs may change on every snapshot. Remove only
             # generated line prefixes so offsets describe stable readable text.
@@ -532,7 +642,7 @@ class Controller:
         if mode == "snapshot":
             result["total_chars"] = len(raw)
             result["content_sha256"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-            result["snapshot_schema"] = "role_name_no_transient_uid_v1"
+            result["snapshot_schema"] = "role_name_state_no_transient_uid_v2"
             excerpt = raw[offset:offset + max_chars]
             # UTF-8 wire budget may be tighter than a requested character budget.
             while size({**result, "snapshot": excerpt}) > wire_limit and excerpt:
@@ -613,10 +723,31 @@ class Controller:
         return observation
 
     @staticmethod
-    def _resolve(page, target):
-        if not isinstance(target, dict) or set(target) - {"role", "name", "exact"} or not isinstance(target.get("role"), str) or not isinstance(target.get("name"), str) or target.get("exact", True) is not True:
-            raise CoreError("INVALID_TARGET", "Target requires an exact role and accessible name, not a cached element UID.")
-        matches = [e for e in page.get("elements", []) if e.get("role") == target["role"] and e.get("name") == target["name"]]
+    def _target_signature(element):
+        return hashlib.sha256(json.dumps([element.get("role"), element.get("name")],
+                                         ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _resolve(page, target, observed_targets=None):
+        if not isinstance(target, dict) or set(target) - {"role", "name", "exact", "uid"} or not isinstance(target.get("role"), str) or not isinstance(target.get("name"), str) or target.get("exact", True) is not True:
+            raise CoreError("INVALID_TARGET", "Target requires an exact role and accessible name, optionally disambiguated by an observed UID.")
+        uid = target.get("uid")
+        if "uid" in target:
+            if not isinstance(uid, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", uid):
+                raise CoreError("INVALID_TARGET", "Observed UID must match [A-Za-z0-9_.:-]{1,128}.")
+            if observed_targets is None:
+                raise CoreError("INVALID_TARGET", "UID targeting requires a bound mutation observation; observation subtrees use exact role and name only.")
+            signature = Controller._target_signature(target)
+            if observed_targets.get(uid) != signature:
+                raise CoreError("TARGET_NOT_OBSERVED", "This UID and exact label were not returned by the supplied observation token.", retryable=True)
+            # Pinned TextSnapshot preserves IDs by loaderId + backendNodeId.
+            # Replacing/removing a node yields a different ID, even if its label
+            # and position match. Never fall back to ordinal or label matching.
+            matches = [e for e in page.get("elements", []) if e.get("uid") == uid]
+            if len(matches) != 1 or Controller._target_signature(matches[0]) != signature:
+                raise CoreError("TARGET_CHANGED", "The observed node disappeared or changed identity/label; observe it again.", retryable=True)
+        else:
+            matches = [e for e in page.get("elements", []) if e.get("role") == target["role"] and e.get("name") == target["name"]]
         if len(matches) != 1:
             code = "TARGET_NOT_FOUND" if not matches else "AMBIGUOUS_TARGET"
             raise CoreError(code, "The target must match exactly one fresh accessible element.", retryable=not matches)
@@ -723,6 +854,15 @@ class Controller:
         execution_returned = False
         input_acknowledged = False
         after = None
+        def finish_failure(state, code):
+            try:
+                self._finish(request_id, state, code)
+            except CoreError as journal_error:
+                # A second error while journaling must not erase the first
+                # operation's known execution boundary in dispatch's outer catch.
+                journal_error.dispatched = True
+                journal_error.input_acknowledged = input_acknowledged
+                raise
         try:
             try:
                 result = action()
@@ -787,7 +927,7 @@ class Controller:
             code = self._backend_code(exc)
             ambiguous = bool(getattr(exc, "ambiguous", False)) or execution_returned or input_acknowledged
             state = "unknown" if ambiguous else "failed"
-            self._finish(request_id, state, code)
+            finish_failure(state, code)
             return {**self._error(code, "The mutation was not automatically retried. Inspect its receipt before deciding what to do next.", False, ambiguous),
                     "receipt": self._receipt_by_id(request_id), "dispatched": True,
                     "input_acknowledged": input_acknowledged, "automatic_replay_allowed": False,
@@ -799,11 +939,11 @@ class Controller:
             error.update(dispatched=True, input_acknowledged=input_acknowledged, automatic_replay_allowed=False,
                          failure_stage="post_action_observation" if input_acknowledged else "dispatch")
             if not self._journal_fault:
-                self._finish(request_id, "unknown", exc.code)
+                finish_failure("unknown", exc.code)
                 error['receipt'] = self._receipt_by_id(request_id)
             return error
         except Exception:
-            self._finish(request_id, "unknown", "UNKNOWN_EXECUTION_OUTCOME")
+            finish_failure("unknown", "UNKNOWN_EXECUTION_OUTCOME")
             return {**self._error("UNKNOWN_EXECUTION_OUTCOME", "The mutation outcome is uncertain. Do not resend it.", False, True),
                     "receipt": self._receipt_by_id(request_id), "dispatched": True,
                     "input_acknowledged": input_acknowledged, "automatic_replay_allowed": False}

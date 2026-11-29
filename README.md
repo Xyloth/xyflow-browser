@@ -2,7 +2,9 @@
 
 A local browser-control system for James's AI workflows. One shared coordinator owns the connection; each AI client has a separate identity and takes a short exclusive lease on the tab it changes. The system stores action receipts before sending input and checks the resulting page. A timeout is an uncertain outcome, never permission to blindly repeat a click.
 
-**November 26 capability update (0.2.0):** the expanded 20-tool controller has been activated and exercised on controlled pages in isolated Chrome and the enrolled connection. The four added tools are `browser_press_key`, `browser_drag`, `browser_renew`, and `browser_reconcile_closed`. The update also adds compact reading, published argument constraints, and clearer navigation/closure outcomes. **Final verification passed: 387 unique tests, 54 isolated-Chrome capability checks and 50 enrolled-Chrome capability checks. The running source fingerprint matches the tested release. See `VALIDATION.md` and `evidence/RELEASE-0.2.0-20261126.json`.**
+**November 27 follow-up (0.3.0): installed, connected and verified.** This update adds exact observed-UID targeting for duplicate labels, visible control-state annotations, and explicit failed-read provenance. It corrects an editor-frame identity failure reproduced with `document.write`. **447 tests passed, plus 67 isolated-Chrome and 67 installed-connection follow-up checks.** All 17 existing tabs and 2,054 prior action receipts were preserved. Chrome and Codex were not restarted. See `VALIDATION.md` and `evidence/RELEASE-0.3.0-20261127.json`. The exact live Canvas editor was not retested; all functional acceptance used controlled local pages. No coursework was navigated, submitted or changed.
+
+**Historical November 26 capability update (0.2.0):** the expanded 20-tool controller was activated and exercised on controlled pages in isolated Chrome and the enrolled connection. The four added tools are `browser_press_key`, `browser_drag`, `browser_renew`, and `browser_reconcile_closed`. The update also added compact reading, published argument constraints, and clearer navigation/closure outcomes. **That release passed 387 unique tests, 54 isolated-Chrome capability checks and 50 enrolled-Chrome capability checks, with a matching installed fingerprint at verification. See `VALIDATION.md` and `evidence/RELEASE-0.2.0-20261126.json`.** These historical results do not establish that the November 27 source changes are active.
 
 The November 26 activation reloaded only the controller. Chrome and Codex were not restarted. The 12 original tab URL entries and all 1,862 pre-upgrade receipts were verified preserved. Fresh Codex discovery found all 20 tools. An existing conversation can retain its earlier 16-tool catalog: refresh that catalog if supported, or use a new conversation. Do not restart Chrome or the shared controller merely to refresh a chat's tools. Check `browser_status` source identity and the finalized release evidence before treating later source edits as active.
 
@@ -55,7 +57,7 @@ To revoke browser access, set `enabled` to `false` in the enrolled receipt; the 
 
 ## Tools and recovery
 
-Start with `browser_status`, `browser_list_pages`, then `browser_observe`. `browser_acquire` grants a lease. Each mutation needs `expected_epoch`, `observation_token`, `lease_token` and a unique `request_id`; preserve that ID if the result is lost. Use exact role/name targets from the observation.
+Start with `browser_status`, `browser_list_pages`, then `browser_observe`. `browser_acquire` grants a lease. Each mutation needs `expected_epoch`, `observation_token`, `lease_token` and a unique `request_id`; preserve that ID if the result is lost. Use exact role/name targets from the observation. Version 0.3.0 additionally permits an observed `uid` to distinguish duplicate labels; confirm the running controller and discovered schema support that version before using it.
 
 Operations cover opening/navigating tabs, clicking, filling, uploading approved local files, taking screenshots, receipt lookup, reconciliation, Pause/Resume and transport reconnect. `browser_receipt` never repeats the request. An uncertain receipt is a reason to inspect the destination, not submit again. The dashboard has the same local Pause/Resume controls and reports broker reachability separately from backend transport state. A live transport alone is not proof of Chrome consent or a successful page action. Its five-second status refresh is ordinary local code and uses no model.
 
@@ -80,6 +82,21 @@ The endurance script uses two real MCP adapters, 24 cycles, 48 counted form subm
 
 Real form/iframe controls are explicitly enabled with `$env:WORKSTATION_OWNED_AUDIT='1'` and `python -m unittest discover -s tests -p test_backend_audit.py -v`. Ordinary discovery deliberately skips those seven browser scenarios. The release report separates these counts to avoid double-counting the audit's other tests.
 
+November 27 focused checks, from this project directory:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_core_observed_targets.py -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_error_provenance.py -v
+node tests\test_document_identity_helper.mjs
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_backend_editors.py -v
+$env:WORKSTATION_OWNED_EDITOR = '1'
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_backend_editors.py -v
+Remove-Item Env:\WORKSTATION_OWNED_EDITOR
+.\.venv\Scripts\python.exe tests\integration_editor_followup.py
+```
+
+The core and provenance tests use deterministic fake backends; the Node helper tests execute the actual identity helper with simulated CDP events. The explicitly enabled editor tests and default follow-up integration use owned isolated Chrome and local fixtures. The integration runs through real MCP adapters and named pipes, checking duplicate targets, replacement-node refusal, state rendering, editor observations and input. `--enrolled` is a separate acceptance mode for newly created loopback fixture tabs in the already-authorized shared connection, after activation; it is not part of the isolated command above and does not prove the reported course page works. Release totals must count overlapping test runs only once.
+
 ## Practical boundaries
 
 This is not a replacement for Windows logon, UAC, protected password verification, MFA, CAPTCHA or a site's access restrictions. It does not repair the earlier native-tool URL-verification failure, disable Chrome's password verification, or promise uninterrupted access during power/internet failures. It gives AI clients a separately implemented, testable browser route for authorized ordinary web work. Native/canvas-only applications and protected dialogs need an appropriate supported tool or human interaction.
@@ -87,6 +104,15 @@ This is not a replacement for Windows logon, UAC, protected password verificatio
 Google's backend is pinned because the read-only identity adapter depends on that exact version. Upgrade only with the full tests. Page changes, browser updates and permission changes can still require intervention; no controller can honestly be called literally failure-proof.
 
 Version 0.2.0 adds ordinary page navigation/edit keys and chords, and drag between two uniquely observed accessible elements. This does not add arbitrary screen coordinates, native dialogs or browser/OS shortcuts. JavaScript modal handling, verified downloads, multi-select, and hover remain outside this update. Pages containing opaque sandbox frames stop interaction because their effective origin cannot be granted ordinary web scope. Prefer a suitable supported fallback for these workflows. File uploads passed earlier isolated tests, but the enrolled profile currently has no approved upload roots.
+
+## November 27 follow-up contracts (0.3.0 source; activation pending)
+
+- **Duplicate labels:** mutation `target` objects, and drag `source`, retain required exact `role` and `name` and may add `uid`. Obtain that UID from an `elements` or `both` observation and use its exact observation token. The UID must have been returned to the same actor in that observation; filtered-out or paginated-away elements are not authorized by that token. A fresh full snapshot must still contain the same UID and exact role/name in the same document, stable tab target and transport epoch. A replaced node is refused even if its label and position match. There is no ordinal/suffix matching or fallback to the other same-named node. Without a UID, labels must still resolve uniquely. Snapshot-only output supplies no UID binding, and observation `subtree` remains a semantic role/name selector without UID support.
+- **Control state:** full, filtered and compact snapshots show known `[selected]`, `[checked]`, `[expanded]`, `[disabled]` and `[required]` states; known false states use `[state=false]` and mixed checkboxes use `[checked=mixed]`. A combobox/listbox's displayed value can be derived from its observed selected-option labels, with structured `value_source="selected_option_labels"`. This is selection evidence, not a claim about an editable field's typed contents. Password and arbitrary text-input values remain omitted. Snapshot-only schema is `role_name_state_no_transient_uid_v2`; state changes affect `content_sha256`, so recheck it during pagination.
+- **Editor documents:** `document.open/write` can leave Puppeteer's cached iframe URL at `about:blank` after CDP reports the inherited document URL. The old cache-equality check then refused every observation even though the document was stable. The replacement checks two complete authoritative CDP proofs of frame, loader, parent, default execution context and effective origin, while retaining exact frame/client coverage. Actual document or context changes still invalidate observations, and opaque or out-of-scope origins still stop enrolled interaction. No partial-page bypass or arbitrary script execution was added.
+- **Failure provenance:** a failed `observe` now identifies `operation="observe"`, `failure_stage="observation"` and `prior_action_outcome="not_evaluated"`, with bounded redacted diagnostic counts/reason codes when available. Its `dispatched=false` describes that read only; it says nothing about an earlier click. Inspect the earlier request's receipt and current destination. Mutation preflight failures, input acknowledgement, and post-action observation failures remain separate. No error automatically permits replay.
+
+The editor fix passed controlled reproduction checks; the exact live Canvas discussion interface was not retested. An iframe can still be unavailable or change while being observed. Use the returned evidence and a supported fallback when needed, without relabeling a failed read as a failed submission. No new authentication access, saved-password workflow, upload root, persistent connection, or live account transaction is introduced by these source changes.
 
 ## November 26 interaction contracts
 

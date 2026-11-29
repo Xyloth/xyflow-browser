@@ -14,5 +14,13 @@
     "original_archive_sha256": "5f370e3c021c579138edda6c51e6ec6213e7935282d9afc6892ee6a4fecf25af",
     "import_kind": "retrospective sanitized source snapshot",
     "changes": "Add keyboard, drag, compact reading and closed-tab reconciliation"
+  },
+  {
+    "version": "0.3.0",
+    "original_release_date": "2026-11-27",
+    "source_archive": "xyflow-browser-0.3.0-source.zip",
+    "original_archive_sha256": "f01cba3c9f7352bb79d8e696aeef2553737ce556a324781978d4fa6c0434f308",
+    "import_kind": "retrospective sanitized source snapshot",
+    "changes": "Repair editor document identity and disambiguate observed controls"
   }
 ]

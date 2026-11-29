@@ -108,6 +108,12 @@ class StdioIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(len(listed),20)
                         self.assertEqual(listed['browser_acquire'].inputSchema['properties']['ttl']['maximum'],120)
                         self.assertEqual(listed['browser_press_key'].inputSchema['properties']['request_id']['pattern'],r'^[A-Za-z0-9_.:-]+$')
+                        click_schema = listed['browser_click'].inputSchema
+                        target_ref = click_schema['properties']['target']['$ref'].split('/')[-1]
+                        target_schema = click_schema['$defs'][target_ref]
+                        uid_schema = next(part for part in target_schema['properties']['uid']['anyOf'] if part.get('type') == 'string')
+                        self.assertEqual(uid_schema['pattern'],r'^[A-Za-z0-9_.:-]{1,128}$')
+                        self.assertEqual(set(target_schema['required']),{'role','name'})
                         result=await session.call_tool('browser_status',{})
                         self.assertFalse(result.isError)
                         payload=result.structuredContent or json.loads(''.join(c.text for c in result.content if c.type=='text'))

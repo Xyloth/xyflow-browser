@@ -1,4 +1,79 @@
-# XyFlow Browser 0.2.0 capability review — November 26, 2026
+# XyFlow Browser 0.3.0 follow-up review — November 27, 2026
+
+**Release status: installed, connected and verified at 11:04 a.m. Eastern.** The running broker's source fingerprint matches the frozen release. It is unpaused, with zero active leases and its one pre-existing unresolved action unchanged. Activation reloaded only the existing controller task; Chrome, Codex and Windows were not restarted. The November 26 release remains preserved below and in its original source ZIP.
+
+Scope: the follow-up report described duplicate labels, omitted selected-state text, confusing navigation/read-error provenance, and persistent observations failing with an open discussion editor. Development used deterministic fixtures and owned local Chrome pages. **No reported course, exam, assignment, discussion or grade page was opened, submitted or changed for this work.** Live Canvas reproduction remains unverified.
+
+| Follow-up issue | Source behavior and evidence boundary |
+| --- | --- |
+| Duplicate accessible labels | A mutation target can add an observed `uid` while retaining exact role/name. The actor's observation token binds only elements actually returned, including pagination/filter limits. A full fresh snapshot must retain that exact UID, role/name, document, stable target and epoch. Node replacement, changed labels, expired/foreign observations and unreturned UIDs are refused. There is no ordinal or suffix-based retargeting. Unscoped duplicate labels still fail as ambiguous. |
+| Snapshot state omission | Full, filtered and compact snapshots carry selected, checked, expanded, disabled and required states, including explicit false/mixed states. Safe combobox/listbox values are derived from selected option labels and identified as `value_source=selected_option_labels`. Arbitrary typed/password values remain omitted. Snapshot-only output uses `role_name_state_no_transient_uid_v2`; state changes alter the pagination content hash. |
+| Failed read confused with earlier input | Failed observations identify their operation and `failure_stage=observation`, state `prior_action_outcome=not_evaluated`, and forbid automatic replay. `dispatched=false` applies to that call, not an earlier click. Mutation preflight, acknowledged input and post-action observation remain distinct. Bounded diagnostics retain reason/phase and frame counts without raw URLs, frame IDs or unrestricted error text. |
+| Stable editor repeatedly rejected | An owned `document.write` iframe reproduced a stale Puppeteer cached URL while CDP reported a stable inherited document URL. Identity now compares two complete authoritative CDP frame/loader/context/origin proofs instead of requiring cache equality. Exact frame/client/parent coverage, opaque-origin rejection and first/last snapshot identity checks remain. Real replacement and simulated loader/context/origin races continue to be rejected. This establishes a concrete controlled cause and correction; it does not establish the exact cause of every live Canvas failure. |
+
+The pinned backend's `TextSnapshot` assigns/reuses element UIDs using loader/backend-node identity. The new core path requires the same observed UID in fresh evidence; it does not infer identity by array position or by stripping UID prefixes. A different backend UID requires a new observation even when the label appears unchanged. Snapshot-only observations contain no target UIDs; callers needing duplicate-label targeting must request elements or both. Observation subtrees remain exact semantic selectors because that read call has no incoming observation token to bind a UID.
+
+## November 27 release finalization
+
+| Validation | Final result and scope |
+| --- | --- |
+| Combined unique unittest total | **447 passed, zero skipped**, with both opt-in Chrome flags enabled. `evidence/full-real-20261127-release.log`. Includes deterministic backend/core cases, actual Windows IPC/process tests and 13 opt-in real Chrome cases. |
+| Dedicated UID/state regressions | **33 passed**, included in the 447 above. `tests/test_core_observed_targets.py`. |
+| Identity proof and editor regressions | **10 passed**, included above: six real Chrome editor cases and four boundary tests; one boundary test executes the actual JavaScript helper against ten simulated CDP races. |
+| Failure provenance regressions | **10 passed**, included above, including acknowledged/uncertain input followed by completion-journal failure. Known dispatch is retained; unknown dispatch is null, never falsely preflight. |
+| Owned MCP follow-up acceptance | **67/67 passed**. `evidence/editor-followup-owned-20261127-110136.json`. Repeated rich/raw editor reads and independently verified edits, duplicate button/link selection, stale/missing UID refusal, state and value redaction, exact pagination. |
+| Existing capability/browser/MCP regressions | **54/54, 40/40, 29/29 passed**. `capabilities-owned-20261127-110005.json`, `isolated-browser-20261127-110030.json`, `mcp-owned-browser-20261127-110022.json` under `evidence/`. These are separate acceptance assertions, not added to the unique unittest count. |
+| Fresh Codex tool-schema discovery | **20 tools**, including the new UID target schema, discovered by a fresh installed app-server without a model turn. `evidence/codex-discovery-20261127-110027.json`. Existing chats may retain older schemas. |
+| Accepted frozen-source fingerprint | `3d195ff4d2414b030b976576ae8b7d1b8fc21b247345327ea962203381bc0f9c` |
+| Installed source, connection and live acceptance | **67/67 passed** through the existing enrolled connection, using five newly created loopback tabs only. `evidence/editor-followup-enrolled-20261127-110330.json`. Running fingerprint independently matched: `evidence/installed-editor-followup-20261127.json`. |
+| Pre-existing tab and journal preservation | All **17** original URL inventory entries preserved; all five test tabs closed. All columns of **2,054** original receipts unchanged; current total 2,064, no prepared/in-flight actions. `evidence/journal-preservation-20261127.json`. |
+
+Initial failures remain in `evidence/`. The editor's original failing controlled reproduction is `editor-owned-before-20261127.jsonl`. Three early integration runs exposed harness errors (invalid test-pipe prefix, an assertion using an observation invalidated by a prior mutation, and an assumption that omitted unchecked state would be explicitly false); the harness was corrected, and its accepted final run is cited above. Known false/mixed states are displayed when supplied by the backend; missing state is not invented. The exact historical Begin tool response could not be recovered: its durable journal shows one acknowledged successful dispatch, so this release does not claim that live click was proven to have returned a false dispatch flag. Separately reproduced post-dispatch journal-failure provenance is fixed and regression tested.
+
+## Reproduce the November 27 verification
+
+Run from `C:\XyFlow Browser` using the existing environment. These commands do not activate the shared controller or open course pages:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -q
+$env:WORKSTATION_OWNED_EDITOR = '1'
+$env:WORKSTATION_OWNED_AUDIT = '1'
+.\.venv\Scripts\python.exe -m unittest discover -s tests -q
+Remove-Item Env:\WORKSTATION_OWNED_EDITOR, Env:\WORKSTATION_OWNED_AUDIT
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_core_observed_targets.py -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_error_provenance.py -v
+node tests\test_document_identity_helper.mjs
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_backend_editors.py -v
+$env:WORKSTATION_OWNED_EDITOR = '1'
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_backend_editors.py -v
+Remove-Item Env:\WORKSTATION_OWNED_EDITOR
+$env:WORKSTATION_OWNED_AUDIT = '1'
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p test_backend_audit.py -v
+Remove-Item Env:\WORKSTATION_OWNED_AUDIT
+.\.venv\Scripts\python.exe tests\integration_editor_followup.py
+.\.venv\Scripts\python.exe tests\integration_capabilities.py
+.\.venv\Scripts\python.exe tests\integration_owned_browser.py
+.\.venv\Scripts\python.exe tests\integration_mcp_owned.py
+.\.venv\Scripts\python.exe tests\integration_codex_discovery.py
+.\.venv\Scripts\python.exe -m compileall -q browser_workstation tests run_mcp.py run_broker.py
+```
+
+The helper and core fixtures exercise actual implementation code with simulated observations/events. The opt-in editor/audit suites and default integration programs launch only owned isolated Chrome profiles and loopback fixture websites. They are actual browser tests, not live-account validation. Explicit fault injection in integration reports remains labeled separately. The discovery command checks a fresh installed Codex app-server's schema; it does not prove that an existing chat refreshes tools.
+
+After authorized activation, `python tests/integration_editor_followup.py --enrolled` is the live-connection acceptance command. It was run successfully for this release. It uses newly created local fixture tabs, checks the pre-existing tab inventory, and does not navigate the reported coursework or replace the shared transport. This is live connection validation on synthetic pages, not a test of the actual Canvas assignment editor.
+
+## Remaining boundaries for 0.3.0
+
+- No blanket promise that all rich editors, cross-origin frames or canvas controls are supported. The fixed `document.write` case is reproduced; the exact live Canvas editor remains untested. No partial-observation or frame-exclusion bypass was added.
+- No arbitrary text-field/password values are exposed to satisfy the current-value request. Selection-derived values describe observed option labels; editable text can differ and remains omitted. Numeric backend value collection was not expanded in this task.
+- UID disambiguation still needs fresh labels, an owned live lease and observation, and a valid request ID. Broker fencing cannot make human/unrelated automation changes atomic with input.
+- A failed read does not undo input, cancel a running exam, prove a submission failed, or authorize replay. Inspect the original receipt and independently observe the destination. Unknown outcomes remain unknown until supported reconciliation.
+- No new upload roots, credential storage, password-vault workflows, security settings, remote access or external service deployment are part of this update. Chrome consent behavior is unchanged; existing-profile reconnect can require another normal Allow.
+- These local checks make no model API calls. Normal AI conversations using the tools still consume their usual allowance.
+
+---
+
+# Historical 0.2.0 capability review — November 26, 2026
 
 **Release status: installed, connected and verified.** The final pre-input failure-classification correction passed both ledger regressions and actual owned Chrome controls: impossible drag preparation emitted zero dragstart/mousedown events, returned a definite failure, and allowed a fresh keyboard action. Once input starts, errors remain uncertain. The running production fingerprint is `64f165e78ce5d565dd778c5e70c21a41f2bdec7a9b81b4529cdcad4a061a98e7`. Final live checks found an unpaused controller, zero active leases, all 12 original tabs preserved with temporary tabs closed, and the pre-existing unresolved action unchanged. See `evidence/installed-capabilities-20261126.json` and `evidence/RELEASE-0.2.0-20261126.json`.
 

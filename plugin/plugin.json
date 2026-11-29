@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "xyflow-browser-workstation",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Private local browser coordination with page leases, verified observations and durable action receipts.",
   "author": {"name": "James Dye"},
   "extensions": {"com.openai": {"interface": {

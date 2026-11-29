@@ -1,4 +1,4 @@
-"""Published catalog and adapter validation for the November 26 capabilities.
+"""Published catalog and adapter validation for the November 26/27 capabilities.
 
 These use a recording pipe stand-in; no live browser, account, or worksheet is touched.
 The existing test_mcp suite additionally checks emitted schemas over real stdio.
@@ -66,11 +66,78 @@ class CapabilitySchemaTests(unittest.IsolatedAsyncioTestCase):
         await self.server.call_tool("browser_drag", params)
         self.assertEqual(self.client.calls, [("drag", params)])
 
-    async def test_drag_rejects_script_or_cached_uid(self):
+    async def test_drag_rejects_script_or_uid_without_semantics(self):
         for invalid in ({"uid": "1_2"}, {"role": "button", "name": "First", "script": "bad"}):
             with self.assertRaises(Exception):
                 await self.server.call_tool("browser_drag", dict(self.common(), source=invalid,
                     target={"role": "button", "name": "Third"}))
+        self.assertEqual(self.client.calls, [])
+
+    async def test_observed_uid_is_optional_bounded_and_published_for_all_target_arguments(self):
+        for name, fields in (("browser_click", ("target",)), ("browser_fill", ("target",)),
+                             ("browser_upload", ("target",)), ("browser_drag", ("source", "target"))):
+            schema = self.tools[name].inputSchema
+            for field in fields:
+                with self.subTest(tool=name, field=field):
+                    target = schema["$defs"][schema["properties"][field]["$ref"].split("/")[-1]]
+                    self.assertEqual(set(target["required"]), {"role", "name"})
+                    self.assertFalse(target["additionalProperties"])
+                    uid = next(item for item in target["properties"]["uid"]["anyOf"] if item.get("type") == "string")
+                    self.assertEqual((uid["minLength"], uid["maxLength"]), (1, 128))
+                    self.assertEqual(uid["pattern"], r"^[A-Za-z0-9_.:-]{1,128}$")
+                    self.assertIn("observation_token", uid["description"])
+
+    async def test_observed_uid_forwarded_with_exact_semantics_and_original_fences(self):
+        target = {"role": "link", "name": "Clothing partner 1", "exact": True, "uid": "12_34"}
+        for method, extra in (("click", {}), ("fill", {"value": "ordinary text"}),
+                              ("upload", {"file_path": "C:\\fixture\\authorized.txt"})):
+            params = dict(self.common(), target=target, **extra)
+            await self.server.call_tool("browser_" + method, params)
+            self.assertEqual(self.client.calls[-1], (method, params))
+
+    async def test_drag_can_disambiguate_both_ends_from_one_observation(self):
+        params = dict(self.common(), source={"role": "button", "name": "Item", "exact": True, "uid": "1_1"},
+                      target={"role": "button", "name": "Item", "exact": True, "uid": "1_2"})
+        await self.server.call_tool("browser_drag", params)
+        self.assertEqual(self.client.calls, [("drag", params)])
+
+    async def test_legacy_targets_do_not_gain_a_null_uid_in_forwarded_arguments(self):
+        target = {"role": "button", "name": "Continue", "exact": True}
+        for method, extra in (("click", {}), ("fill", {"value": "ordinary text"}),
+                              ("upload", {"file_path": "C:\\fixture\\authorized.txt"}),
+                              ("drag", {"source": target})):
+            params = dict(self.common(), target=target, **extra)
+            await self.server.call_tool("browser_" + method, params)
+            self.assertEqual(self.client.calls[-1], (method, params))
+
+    async def test_invalid_uid_or_uid_without_required_semantics_never_reaches_pipe(self):
+        invalid_targets = [{"role": "button", "name": "Item", "uid": uid}
+                           for uid in ("", "a" * 129, "has space", "quotes\"", "line\nbreak", "nonascii-é", 123)]
+        invalid_targets += [{"uid": "1_2"}, {"role": "button", "uid": "1_2"},
+                            {"name": "Item", "uid": "1_2"},
+                            {"role": "button", "name": "Item", "uid": "1_2", "exact": False}]
+        for target in invalid_targets:
+            with self.subTest(target=target):
+                with self.assertRaises(Exception):
+                    await self.server.call_tool("browser_click", dict(self.common(), target=target))
+        self.assertEqual(self.client.calls, [])
+
+    async def test_uid_disambiguation_cannot_omit_the_observation_fence(self):
+        params = dict(self.common(), target={"role": "button", "name": "Item", "uid": "1_2"})
+        del params["observation_token"]
+        with self.assertRaises(Exception):
+            await self.server.call_tool("browser_click", params)
+        self.assertEqual(self.client.calls, [])
+
+    async def test_subtree_schema_and_validation_disallow_unbound_uid(self):
+        schema = self.tools["browser_observe"].inputSchema
+        ref = next(item["$ref"] for item in schema["properties"]["subtree"]["anyOf"] if "$ref" in item)
+        subtree = schema["$defs"][ref.split("/")[-1]]
+        self.assertNotIn("uid", subtree["properties"])
+        self.assertFalse(subtree["additionalProperties"])
+        with self.assertRaises(Exception):
+            await self.server.call_tool("browser_observe", dict(page_id=1,
+                subtree={"role": "main", "name": "", "uid": "1_2"}))
         self.assertEqual(self.client.calls, [])
 
     async def test_new_keyboard_and_drag_cannot_omit_fencing(self):

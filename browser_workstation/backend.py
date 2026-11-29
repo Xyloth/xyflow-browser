@@ -28,6 +28,23 @@ MAX_FRAME = 24 * 1024 * 1024
 MAX_SNAPSHOT_NODES = 10000
 _EOF = object()
 
+
+def _identity_diagnostics(raw):
+    """Accept only bounded codes/counts; never forward frame URLs or raw errors."""
+    if not isinstance(raw, dict):
+        return {}
+    result = {}
+    for key in ("phase", "reason"):
+        value = raw.get(key)
+        if isinstance(value, str) and re.fullmatch(r"[a-z0-9_:-]{1,80}", value):
+            result[key] = value
+    for key in ("frame_count", "before_frame_count", "after_frame_count", "frame_coverage_count",
+                "missing_context_count", "url_mismatch_count"):
+        value = raw.get(key)
+        if type(value) is int and 0 <= value <= MAX_SNAPSHOT_NODES:
+            result[key] = value
+    return result
+
 # Page input only. Text belongs in fill(); browser chrome, OS shortcuts, held
 # keys and clipboard/password-manager interaction are not exposed here.
 _WEB_KEYS = ("Space", "Enter", "Escape", "Tab", "ArrowUp", "ArrowDown", "ArrowLeft",
@@ -698,7 +715,10 @@ class GoogleBackend:
             code = result.get("error", "identity_unavailable") if isinstance(result, dict) else "protocol_error"
             if code == "session_changed":
                 self.epoch = uuid.uuid4().hex
-            raise BrowserError(code, "The exact page document identity could not be verified; obtain a fresh observation.")
+            error = BrowserError(code, "The exact page document identity could not be verified; obtain a fresh observation.")
+            raw = result.get("diagnostics", {}) if isinstance(result, dict) else {}
+            error.diagnostics = _identity_diagnostics(raw)
+            raise error
         identity = result.get("document_id")
         target_identity = result.get("target_id")
         if result.get("page_id") != page_id or not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity) or \
@@ -731,7 +751,11 @@ class GoogleBackend:
             if after["url"] != before["url"] or first_identity["document_id"] != last_identity["document_id"] or \
                     any(item["url"] != after["url"] for item in (first_identity, last_identity)):
                 code = "stale_snapshot" if self.epoch == observation_epoch else "session_changed"
-                raise BrowserError(code, "The page navigated while observing; obtain another snapshot.")
+                error = BrowserError(code, "The page document changed while observing; obtain another snapshot.")
+                error.diagnostics = {"phase": "observe", "reason": "document_changed_during_snapshot",
+                    "before_frame_count": len(first_identity.get("frames", [])),
+                    "after_frame_count": len(last_identity.get("frames", []))}
+                raise error
             return {"page_id": page_id, "url": after["url"], "title": after["title"],
                     "snapshot": snapshot, "elements": elements, "epoch": self.epoch,
                     "document_id": last_identity["document_id"], "target_id": last_identity["target_id"],

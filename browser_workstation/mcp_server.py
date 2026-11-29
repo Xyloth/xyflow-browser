@@ -22,16 +22,22 @@ RequestId = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-
 LeaseTTL = Annotated[int, Field(ge=1, le=120, strict=True,
     description="Lease duration in seconds, inclusive range 1–120. Renew the same lease before expiry.")]
 StableTargetId = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")]
+ObservedUID = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]{1,128}$",
+    description="Optional disambiguator copied from the elements returned with this actor's exact observation_token. Requires matching exact role/name and an unchanged live node in the same document; not a selector or a reusable cached ID.")]
 KeyChord = Annotated[str, Field(min_length=1, max_length=64, json_schema_extra={"enum": list(SUPPORTED_KEYS)},
     description="One supported web-page key/chord. Focus the observed choice first; reobserve after each step. Browser/OS shortcuts and typed strings are not accepted."), AfterValidator(validate_key)]
 URL = Annotated[str, Field(min_length=1, max_length=8192)]
 
 
-class Target(BaseModel):
+class SemanticTarget(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role: Annotated[str, Field(min_length=1, max_length=100)]
     name: Annotated[str, Field(max_length=4096)]
     exact: Literal[True] = True
+
+
+class Target(SemanticTarget):
+    uid: ObservedUID | None = None
 
 
 class Expectation(BaseModel):
@@ -83,7 +89,7 @@ def create_server(client=None) -> FastMCP:
                         max_chars: Annotated[int, Field(ge=1, le=65536, strict=True)] = 65536,
                         offset: Annotated[int, Field(ge=0, le=100000000, strict=True)] = 0,
                         limit: Annotated[int, Field(ge=1, le=1000, strict=True)] = 200,
-                        subtree: Target | None = None,
+                        subtree: SemanticTarget | None = None,
                         text_contains: Annotated[str, Field(min_length=1, max_length=1000)] | None = None,
                         context_chars: Annotated[int, Field(ge=0, le=2000, strict=True)] = 200) -> dict:
         """Read fresh page evidence and token. Use snapshot-only to avoid duplicate text; subtree selects one exact accessible region (e.g. role main). Offset counts characters for snapshot output and elements otherwise. Pagination is a fresh read, so check document identity between pages."""
@@ -140,8 +146,8 @@ def create_server(client=None) -> FastMCP:
     @server.tool(annotations=web_write)
     def browser_click(page_id: PageId, target: Target, lease_token: ShortId, expected_epoch: ShortId,
                       observation_token: ShortId, request_id: RequestId, expect: Expectation | None = None) -> dict:
-        """Click a unique fresh target. Declare expect.tab_closed=true when closure is intended. Navigation/closure evidence does not prove business success; unknown outcomes are never retried."""
-        return mutation("click",page_id,lease_token,expected_epoch,observation_token,request_id,target=target.model_dump(),expect=expect)
+        """Click an exact fresh target. If labels repeat, add the uid returned in this exact observation_token; role/name remain required. Declare expect.tab_closed=true when closure is intended. Navigation/closure evidence does not prove business success; unknown outcomes are never retried."""
+        return mutation("click",page_id,lease_token,expected_epoch,observation_token,request_id,target=target.model_dump(exclude_none=True),expect=expect)
 
     @server.tool(annotations=web_write)
     def browser_press_key(page_id: PageId, key: KeyChord, lease_token: ShortId, expected_epoch: ShortId,
@@ -152,23 +158,23 @@ def create_server(client=None) -> FastMCP:
     @server.tool(annotations=web_write)
     def browser_drag(page_id: PageId, source: Target, target: Target, lease_token: ShortId, expected_epoch: ShortId,
                      observation_token: ShortId, request_id: RequestId, expect: Expectation | None = None) -> dict:
-        """Drag one uniquely matched fresh accessible source onto a uniquely matched target. Both are resolved from the same fresh document; verify resulting order/match before submitting."""
+        """Drag one exact fresh accessible source onto an exact target. Each may include a uid from this observation_token to disambiguate labels. Both are resolved in the same fresh document; verify resulting order/match before submitting."""
         return mutation("drag", page_id, lease_token, expected_epoch, observation_token, request_id,
-                        source=source.model_dump(), target=target.model_dump(), expect=expect)
+                        source=source.model_dump(exclude_none=True), target=target.model_dump(exclude_none=True), expect=expect)
 
     @server.tool(annotations=web_write)
     def browser_fill(page_id: PageId, target: Target, value: Annotated[str, Field(max_length=65536)],
                      lease_token: ShortId, expected_epoch: ShortId, observation_token: ShortId,
                      request_id: RequestId, expect: Expectation | None = None) -> dict:
-        """Fill a unique authorized web field. Values are not retained in broker logs."""
-        return mutation("fill",page_id,lease_token,expected_epoch,observation_token,request_id,target=target.model_dump(),value=value,expect=expect)
+        """Fill an exact authorized web field; an optional uid must come from this observation_token. Values are not retained in broker logs."""
+        return mutation("fill",page_id,lease_token,expected_epoch,observation_token,request_id,target=target.model_dump(exclude_none=True),value=value,expect=expect)
 
     @server.tool(annotations=web_write)
     def browser_upload(page_id: PageId, target: Target, file_path: Annotated[str, Field(min_length=1,max_length=32768)],
                        lease_token: ShortId, expected_epoch: ShortId, observation_token: ShortId,
                        request_id: RequestId, expect: Expectation | None = None) -> dict:
-        """Upload an explicitly authorized file within the broker's configured file roots."""
-        return mutation("upload",page_id,lease_token,expected_epoch,observation_token,request_id,target=target.model_dump(),file_path=file_path,expect=expect)
+        """Upload an explicitly authorized file within enrolled roots to an exact field; an optional uid must come from this observation_token."""
+        return mutation("upload",page_id,lease_token,expected_epoch,observation_token,request_id,target=target.model_dump(exclude_none=True),file_path=file_path,expect=expect)
 
     @server.tool(annotations=read)
     def browser_screenshot(page_id: PageId) -> dict:

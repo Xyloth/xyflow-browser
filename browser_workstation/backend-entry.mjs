@@ -133,6 +133,7 @@ async function documentIdentity(params, boundPage = undefined) {
       !Number.isSafeInteger(params.pageId) || params.pageId < 1) {
     return {ok: false, error: 'invalid_request'};
   }
+  const diagnostics = {phase: 'document_identity'};
   try {
     await context.ensureBrowser();
     if (context.consumeReconnectNotice()) return {ok: false, error: 'session_changed'};
@@ -145,6 +146,7 @@ async function documentIdentity(params, boundPage = undefined) {
     // Pinned Puppeteer exposes each frame's owning CDP client; read every unique
     // client and prove exact coverage before treating a snapshot as complete.
     const knownFrames = page.pptrPage.frames();
+    diagnostics.before_frame_count = knownFrames.length;
     if (!knownFrames.length || knownFrames.length > 10000) throw new Error('Invalid frame coverage');
     const known = new Map(knownFrames.map(frame => [frame._id, {
       frame, client: frame.client, parentId: frame.parentFrame()?._id ?? null,
@@ -152,59 +154,91 @@ async function documentIdentity(params, boundPage = undefined) {
     if (known.size !== knownFrames.length || knownFrames.some(frame => !frame._id || !frame.client?.send)) {
       throw new Error('Invalid frame coverage');
     }
-    const records = new Map();
-    const executionOrigins = new Map();
-    const visit = (tree, depth = 0) => {
-      if (depth > 100 || records.size >= 10000 ||
-          !tree?.frame?.id || !tree.frame.loaderId) throw new Error('Invalid frame tree');
-      const record = {frame_id: tree.frame.id, loader_id: tree.frame.loaderId,
-        parent_id: tree.frame.parentId ?? known.get(tree.frame.id)?.parentId ?? null,
-        url: tree.frame.url + (tree.frame.urlFragment ?? ''), document_origin: tree.frame.securityOrigin ?? null};
-      const previous = records.get(record.frame_id);
-      if (previous && JSON.stringify(previous) !== JSON.stringify(record)) throw new Error('Frame identity changed while reading');
-      records.set(record.frame_id, record);
-      for (const child of tree.childFrames ?? []) visit(child, depth + 1);
-    };
     const clients = [...new Set(knownFrames.map(frame => frame.client))];
     const readClient = async client => {
       const session = await client.target().createCDPSession();
-      const origins = new Map();
+      const contexts = new Map();
       session.on('Runtime.executionContextCreated', event => {
         const description = event.context;
         if (description.auxData?.isDefault && description.auxData?.frameId) {
-          origins.set(description.auxData.frameId, description.origin);
+          contexts.set(description.id, {frame_id: description.auxData.frameId,
+            security_origin: description.origin, execution_context_id: description.uniqueId});
         }
       });
+      session.on('Runtime.executionContextDestroyed', event => contexts.delete(event.executionContextId));
+      session.on('Runtime.executionContextsCleared', () => contexts.clear());
       try {
         // Runtime.enable reports existing context metadata. No expression is
         // evaluated. Unlike Page.Frame.securityOrigin, this catches opaque
         // sandbox contexts whose document URL still has an ordinary origin.
         await session.send('Runtime.enable');
         const tree = await session.send('Page.getFrameTree');
-        return {tree, origins};
+        return {tree, contexts: [...contexts.values()]};
       } finally {
         await session.detach().catch(() => {});
       }
     };
-    for (let offset = 0; offset < clients.length; offset += 8) {
-      const replies = await Promise.all(clients.slice(offset, offset + 8).map(readClient));
-      for (const {tree, origins} of replies) {
-        visit(tree.frameTree);
-        for (const [frameId, effectiveOrigin] of origins) {
-          if (executionOrigins.has(frameId) && executionOrigins.get(frameId) !== effectiveOrigin) {
-            throw new Error('Frame identity changed while reading origins');
+    const readProof = async () => {
+      const records = new Map();
+      const executionContexts = new Map();
+      const visit = (tree, depth = 0) => {
+        if (depth > 100 || records.size >= 10000 ||
+            !tree?.frame?.id || !tree.frame.loaderId) throw new Error('Invalid frame tree');
+        const record = {frame_id: tree.frame.id, loader_id: tree.frame.loaderId,
+          parent_id: tree.frame.parentId ?? known.get(tree.frame.id)?.parentId ?? null,
+          url: tree.frame.url + (tree.frame.urlFragment ?? ''), document_origin: tree.frame.securityOrigin ?? null};
+        const previous = records.get(record.frame_id);
+        if (previous && JSON.stringify(previous) !== JSON.stringify(record)) {
+          diagnostics.reason = 'conflicting_frame_records';
+          throw new Error('Frame identity changed while reading');
+        }
+        records.set(record.frame_id, record);
+        for (const child of tree.childFrames ?? []) visit(child, depth + 1);
+      };
+      for (let offset = 0; offset < clients.length; offset += 8) {
+        const replies = await Promise.all(clients.slice(offset, offset + 8).map(readClient));
+        for (const {tree, contexts} of replies) {
+          visit(tree.frameTree);
+          for (const item of contexts) {
+            const previous = executionContexts.get(item.frame_id);
+            if (typeof item.execution_context_id !== 'string' || !item.execution_context_id ||
+                (previous && JSON.stringify(previous) !== JSON.stringify(item))) {
+              diagnostics.reason = 'conflicting_execution_contexts';
+              throw new Error('Frame identity changed while reading origins');
+            }
+            executionContexts.set(item.frame_id, item);
           }
-          executionOrigins.set(frameId, effectiveOrigin);
         }
       }
+      const afterFrames = page.pptrPage.frames();
+      diagnostics.after_frame_count = afterFrames.length;
+      diagnostics.frame_coverage_count = records.size;
+      diagnostics.missing_context_count = afterFrames.filter(frame => !executionContexts.has(frame._id)).length;
+      diagnostics.url_mismatch_count = afterFrames.filter(frame => records.has(frame._id) && records.get(frame._id).url !== frame.url()).length;
+      if (afterFrames.length !== known.size || records.size !== known.size || afterFrames.some(frame =>
+        !known.has(frame._id) || known.get(frame._id).frame !== frame || known.get(frame._id).client !== frame.client ||
+        known.get(frame._id).parentId !== (frame.parentFrame()?._id ?? null) ||
+        !records.has(frame._id) || records.get(frame._id).parent_id !== known.get(frame._id).parentId ||
+        !executionContexts.has(frame._id))) {
+        diagnostics.reason = diagnostics.missing_context_count ? 'frame_execution_context_missing' : 'frame_coverage_changed';
+        throw new Error('Frame identity changed or coverage is incomplete');
+      }
+      for (const record of records.values()) {
+        record.security_origin = executionContexts.get(record.frame_id).security_origin;
+        record.execution_context_id = executionContexts.get(record.frame_id).execution_context_id;
+      }
+      return new Map([...records.entries()].sort(([a], [b]) => a.localeCompare(b)));
+    };
+    // document.open/write can update CDP's document URL without updating
+    // Puppeteer's cached frame.url(). It is not a navigation race. Compare two
+    // complete authoritative proofs instead, including default execution-context
+    // identity and effective origin, while retaining exact frame/client coverage.
+    const firstRecords = await readProof();
+    const records = await readProof();
+    if (JSON.stringify([...firstRecords.values()]) !== JSON.stringify([...records.values()])) {
+      diagnostics.reason = 'authoritative_frame_identity_changed';
+      throw new Error('Frame identity changed between authoritative reads');
     }
-    const afterFrames = page.pptrPage.frames();
-    if (afterFrames.length !== known.size || records.size !== known.size || afterFrames.some(frame =>
-      !known.has(frame._id) || known.get(frame._id).client !== frame.client ||
-      !records.has(frame._id) || records.get(frame._id).url !== frame.url() || !executionOrigins.has(frame._id))) {
-      throw new Error('Frame identity changed or coverage is incomplete');
-    }
-    for (const record of records.values()) record.security_origin = executionOrigins.get(record.frame_id);
     const topFrame = records.get(page.pptrPage.mainFrame()._id);
     if (!topFrame) throw new Error('Main frame identity is unavailable');
     const frames = [...records.values()];
@@ -219,7 +253,7 @@ async function documentIdentity(params, boundPage = undefined) {
     const code = message.includes('dialog') ? 'authentication_required' :
       message.includes('frame identity changed') ? 'stale_snapshot' :
       message.includes('page') && message.includes('not found') ? 'page_missing' : 'identity_unavailable';
-    return {ok: false, error: code};
+    return {ok: false, error: code, diagnostics: {...diagnostics, reason: diagnostics.reason ?? code}};
   }
 }
 

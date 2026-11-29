@@ -11,9 +11,9 @@ These are the custom controller's tools. Chrome and the pinned Chrome DevTools M
 | `browser_observe` | Read a fresh bounded page snapshot and stable identity; obtain an observation token. Select snapshot-only, element-only, a subtree, or text-match context and paginate the result. |
 | `browser_open_page` | Open an authorized HTTP(S) page with a durable action receipt. |
 | `browser_navigate` | Navigate a tab after validating its lease and fresh observation. |
-| `browser_click` | Click one exact, uniquely matched role/name element. Declare an intended tab closure with `expect: {"tab_closed": true}`. |
+| `browser_click` | Click one exact role/name element; use an optional observation-bound `uid` to distinguish duplicate labels. Declare an intended tab closure with `expect: {"tab_closed": true}`. |
 | `browser_press_key` | Send one supported key/chord to the current page focus with the same lease, identity fences and receipt as other mutations. |
-| `browser_drag` | Drag a unique fresh accessible `source` onto a unique fresh accessible `target`, resolved in the same observed document. |
+| `browser_drag` | Drag exact accessible `source` onto exact `target`, optionally disambiguated by their observed UIDs and resolved in the same fresh document. |
 | `browser_fill` | Fill an authorized web field; typed values are not written to the broker journal. Saved-password workflows are currently paused by James. |
 | `browser_upload` | Select an explicitly authorized local file from an enrolled file root. No live file roots are currently enrolled. |
 | `browser_screenshot` | Capture a browser page, not the Windows desktop. |
@@ -36,13 +36,25 @@ Global operating instructions: `C:\Users\example-user\.codex\AGENTS.md`, section
 - Every mutation retains `page_id`, `lease_token`, `expected_epoch`, `observation_token`, and a unique action `request_id`. Reusing an ID reads the earlier receipt; it does not repeat input.
 - `target_id` in closed-target reconciliation is the original stable 64-character lowercase hexadecimal identity, never a recycled numeric page ID.
 
+## Duplicate labels and observed UIDs
+
+Mutation targets still require `role`, `name`, and exact matching (`exact` defaults to `true`; `false` is rejected). With no UID, multiple matching elements return `AMBIGUOUS_TARGET` before input. To select a particular duplicate, copy its `uid` from the elements returned with the **same actor's exact `observation_token`** (`output: "elements"` or the default `"both"`):
+
+```json
+{"role":"link","name":"Clothing partner 1","exact":true,"uid":"12_34"}
+```
+
+The UID is an optional disambiguator on click, fill, upload, and both drag targets. Its published format is 1–128 ASCII letters/digits or `-_.:` (`^[A-Za-z0-9_.:-]{1,128}$`). It must have been returned in that observation and remain attached to the same exact role/name node in a fresh snapshot of the same document, stable tab, and epoch. A missing, replaced, stale, or foreign-observation UID cannot fall back to another matching label or ordinal. Fresh observation and deliberate reselection are required; an uncertain action still keeps its original request ID.
+
+This is not a CSS selector, arbitrary node-ID input, or permission to reuse cached IDs after navigation. Snapshot-only reading omits UIDs and cannot supply a UID-bound target; obtain an element observation first. `browser_observe(subtree=...)` remains exact role/name-only because it has no incoming observation token to bind a UID. Existing role/name-only calls retain their prior serialized arguments.
+
 ## Keyboard and reorder
 
 `browser_press_key` accepts a single supported key/chord per action. Base keys are `Space`, `Enter`, `Escape`, `Tab`, the four `Arrow` keys, `Home`, `End`, `PageUp`, `PageDown`, `Backspace`, and `Delete`; their `Shift+` forms are also supported. Selection/navigation chords include `Control+A`, `Control+` arrows/Home/End, and `Control+Shift+` arrows/Home/End. The schema publishes the exact backend enum. Browser/OS hotkeys, function keys, arbitrary typed sequences and password-manager shortcuts are not exposed.
 
 For an accessible reorder widget, first click the observed choice to focus it, then use one `Space`, fresh observation, the necessary `ArrowDown`/`ArrowUp` actions with fresh observations, and one `Space` to drop. Give the widget time to settle and inspect the resulting order before a separate submission. Do not assume its destination cursor starts at the selected item's original position; the reported publisher widget starts at the first drop zone.
 
-`browser_drag` takes `source` and `target` exact role/name objects. It resolves both against the same fresh document and uses the upstream browser drag handler. It does not add a native desktop or arbitrary-coordinate input tool. Keyboard-accessible reordering remains useful when a site's own drag implementation does not respond to pointer drag.
+`browser_drag` takes `source` and `target` exact role/name objects, each optionally containing a UID from the same supplied observation. It resolves both against the same fresh document and uses the upstream browser drag handler. It does not add a native desktop or arbitrary-coordinate input tool. Keyboard-accessible reordering remains useful when a site's own drag implementation does not respond to pointer drag.
 
 ## Compact reading
 
@@ -54,12 +66,16 @@ For an accessible reorder widget, first click the observed choice to focus it, t
 | `max_chars` | Integer 1–65,536; default 65,536. Truncation and pagination metadata remain explicit. |
 | `offset` | Integer 0–100,000,000; character offset for snapshot output, element offset otherwise. |
 | `limit` | Integer 1–1,000; default 200; bounds the element page. |
-| `subtree` | Exact accessible role/name target, including the region itself and its descendants. Example: `{"role":"main","name":"","exact":true}` when exactly one such region was observed. |
+| `subtree` | Exact accessible role/name target, including the region itself and its descendants. Example: `{"role":"main","name":"","exact":true}` when exactly one such region was observed. UID is not accepted on this unbound observation argument. |
 | `text_contains` | Literal nonempty text match of at most 1,000 characters for a bounded surrounding excerpt. |
 | `context_chars` | Integer 0–2,000; default 200. |
 | `role`, `name_contains` | Existing literal role/name element filters remain supported. |
 
 Each page of output comes from a fresh observation. Compare stable target and document identities across pagination; a cursor does not freeze a changing webpage. Filtering changes the returned excerpt, not authorization or the complete fresh target-resolution checks used before input.
+
+Snapshots preserve control state: `[selected]`, `[checked]`, `[expanded]`, `[disabled]`, and `[required]`; explicit false is shown as `[selected=false]` (and equivalent state names), and mixed checkboxes as `[checked=mixed]`. Snapshot-only output advertises `snapshot_schema: "role_name_state_no_transient_uid_v2"`. Changes in these states also change the snapshot pagination digest, so callers can detect a changed page between chunks.
+
+Safe displayed values are limited to selected option labels for combobox/listbox controls (`value_source: "selected_option_labels"`) and backend-provided numeric range values (`value_source: "numeric_range"`). Textbox, password, and editable-text values remain omitted. The snapshot and structured elements describe the same states; compact reading does not silently discard a selected filter.
 
 ## Navigation and closure outcomes
 

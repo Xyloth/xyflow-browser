@@ -65,7 +65,7 @@ def run():
         raise TimeoutError('Codex discovery deadline exceeded')
     try:
         initialize = request('initialize', {'clientInfo':{'name':'xyflow-browser-discovery-test',
-            'version':'0.2.0'}, 'capabilities':{'experimentalApi':True,'explicitGatewayOauth':True}})
+            'version':'0.3.0'}, 'capabilities':{'experimentalApi':True,'explicitGatewayOauth':True}})
         send({'jsonrpc':'2.0','method':'initialized','params':{}})
         result = request('mcpServerStatus/list', {'serverName':'xyflow-browser',
             'detail':'toolsAndAuthOnly','limit':10})
@@ -86,6 +86,16 @@ def run():
         report['new_capability_tools_discovered'] = True
         report['acquire_ttl_schema'] = tool_schemas.get('browser_acquire', {}).get('properties', {}).get('ttl')
         report['click_request_id_schema'] = tool_schemas.get('browser_click', {}).get('properties', {}).get('request_id')
+        click_schema = tool_schemas['browser_click']
+        target_schema = click_schema['properties']['target']
+        if '$ref' in target_schema:
+            target_schema = click_schema['$defs'][target_schema['$ref'].rsplit('/', 1)[-1]]
+        uid_schema = target_schema['properties']['uid']
+        report['observed_target_uid_schema'] = uid_schema
+        uid_string = next((item for item in uid_schema.get('anyOf', [uid_schema]) if item.get('type') == 'string'), {})
+        assert uid_string.get('pattern') == '^[A-Za-z0-9_.:-]{1,128}$'
+        assert {'role', 'name'} <= set(target_schema.get('required', []))
+        report['observed_target_uid_discovered'] = True
         assert not report['tools_error_present']
         report['success'] = True
     except Exception as exc:
