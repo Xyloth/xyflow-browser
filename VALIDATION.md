@@ -4,6 +4,35 @@ XyFlow distinguishes simulated backend tests, disposable real-Chrome tests,
 optional host-dependent desktop interaction, and a user's live installation.
 None is silently substituted for another.
 
+## Source validation 0.5.2 — December 2, 2026
+
+The final frozen Windows run passed **884 Python tests with zero skips**, including disposable Chrome, real MCP/pipe workers, and controlled subprocess exit cases. The runtime source hash matched before and after the run. **43 native-wrapper fixtures passed** without desktop input. Both runners made zero model API calls and did not use the user's signed-in profile.
+
+- [Python result](evidence/public-0.5.2-python-validation.json)
+- [Native fixture result](evidence/public-0.5.2-native-validation.json)
+- [Source receipt](evidence/RELEASE-0.5.2-20261202.json)
+
+New coverage exercises read-only status without allocation, shared approved connections with separate tab leases, ordinary transport failover with original receipts preserved, exact pending-attempt cancellation, late protected outcomes, final reader drain, durable cancellation across restart, and explicit canceled-worker replacement preferring an approved sibling. Fixed diagnostic tokens retain access-refusal provenance without page content or credentials.
+
+The development workstation's installed 0.5.1 helper was separately preserved while one redundant pending helper was stopped. Its cached marker and a sign-in-page access refusal remained unresolved. The 0.5.2 source results do **not** establish installed behavior, prompt disappearance, saved-password-menu support, or successful account login. See [connection reuse and activation limits](docs/CONNECTION-REUSE.md).
+
+## Source validation 0.5.1 — December 2, 2026
+
+The frozen Windows run passed **798 Python tests with zero skips**, including
+owned Chrome and socket lifecycle fixtures. The runtime source hash was unchanged
+through the run. **43 native-wrapper fixtures passed** without desktop input.
+
+- [Python result](evidence/public-0.5.1-python-validation.json)
+- [Native fixture result](evidence/public-0.5.1-native-validation.json)
+- [Source receipt](evidence/RELEASE-0.5.1-20261202.json)
+
+Added coverage includes foreign-worker non-starting refresh, typed terminal-attempt
+classification, protected-stop precedence, persistence, concurrent diagnostics,
+read-only legacy preflight, bounded evidence migration and actual coordinator
+startup consuming that migration with original unknown actions unchanged.
+See [approval lifecycle](docs/APPROVAL-LIFECYCLE.md). Live installation acceptance
+is separate; this source receipt does not assert it succeeded.
+
 ## Public release 0.5.0 — December 2, 2026
 
 The final Windows run passed **753 Python tests with zero skips**, including the

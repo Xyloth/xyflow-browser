@@ -8,6 +8,19 @@ Each individual check had a valid purpose: preserve uncertain input, prevent one
 
 This was an availability defect in the interaction between shared recovery and concurrent sessions. The trigger that originally caused the connection to fail was not established. The observed dependency and its recovery consequences were reproducible independently of that trigger.
 
+## Reassessment after live acceptance
+
+Later acceptance testing encountered two additional conditions: an obsolete shared approval marker and a host desktop-runtime URL-verification rejection. Neither explains away the independently reproduced recovery cycle above.
+
+| Condition | Evidence and ownership | Response |
+|---|---|---|
+| Failed connection plus foreign unresolved actions | Controller guards prevented reconnection while reconciliation needed that connection; reproduced in isolated tests. | Separate observation repair from action outcome and retain original receipts. |
+| Ended connection attempt still marked approval-pending | Fresh diagnostics showed a settled transport failure while the coordinator retained the old marker. | Refresh matching-attempt evidence and retire only the obsolete marker; see [approval lifecycle](APPROVAL-LIFECYCLE.md). |
+| Genuine new Chrome approval request | A new connection attempt may still await browser permission after the obsolete marker is removed. | Preserve that request and report consent as pending. The controller does not grant it. |
+| Host desktop runtime cannot verify a browser URL | The native observation call rejected access before providing a usable screenshot or target. | Report the host-runtime limitation separately; worker repair does not fix it. |
+
+The worker pool also implements the requested concurrent-workspace capability. It is a broader architectural choice, not proof that more helpers eliminate Chrome's shared consent requirement. Controlled concurrency tests support its isolation contracts; the actual enrolled connection must still pass live acceptance.
+
 ## Separate the questions
 
 **Can we read the browser again?** A failed controller helper can be retired and replaced after its exact process exit is verified. This does not close Chrome, discard its tabs, or infer what a website did.

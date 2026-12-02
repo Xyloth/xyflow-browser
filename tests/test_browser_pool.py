@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 
 from browser_workstation.core import Controller
@@ -18,6 +20,7 @@ from browser_workstation.errors import BrowserError
 from browser_workstation.pool import PoolSupervisor
 from browser_workstation.backend import GoogleBackend
 from browser_workstation.fixtures import FixtureServer
+from browser_workstation.legacy_gate_migration import prepare_migration
 from tests.test_core import Clock, FakeBackend
 
 
@@ -51,9 +54,40 @@ class PoolBackend(FakeBackend):
         self.closed_windows = []
         self.window_error = None
         self.window_calls = 0
+        self.helper_instance = str(uuid.uuid4())
+        self.attempt_id = str(uuid.uuid4())
+        self.gate_fresh = True
+        self.gate_deferred = False
+        self.failure_evidence = None
+        self.attempt_override = None
+        self.health = {"state": "ready", "pending_read_count": 0, "outstanding_request_count": 0,
+                       "active_caller_count": 0, "unsettled_dispatch_count": 0,
+                       "pending_approval_possible": False, "late_terminal_notice_pending": False,
+                       "last_late_code": None}
+        self.status_calls = 0
 
     def connection_status(self):
-        return {"browser_connection": self.connection, "connection_gate": {"state": self.gate}}
+        self.status_calls += 1
+        attempt = {"helper_instance": self.helper_instance, "attempt_id": self.attempt_id if self.gate != "idle" else None,
+                   "settled": self.gate in {"connected", "failed", "denied"},
+                   "outcome": {"idle": "idle", "pending": "pending", "connected": "connected", "failed": "unknown_failed", "denied": "protected_stop"}[self.gate],
+                   "terminal_source": "connect_promise_resolved" if self.gate == "connected" else "none" if self.gate in {"idle", "pending"} else "unclassified_error",
+                   "transport_code": None}
+        return {"browser_connection": self.connection, "connection_gate": {"state": self.gate,
+                "fresh": self.gate_fresh, "deferred_for_pending_handler": self.gate_deferred,
+                "attempt_count": 0 if self.gate == "idle" else 1,
+                "attempt": copy.deepcopy(self.attempt_override or attempt),
+                **({"failure": self.failure_evidence} if self.failure_evidence else {})},
+                "read_recovery": copy.deepcopy(self.health), "transport": "connected"}
+
+    def terminal_transport_failure(self, *, authoritative=True):
+        self.connection, self.gate = "reconnect_required", "failed"
+        self.failure_evidence = {"subtype": "endpoint_unavailable", "phase": "connection_attempt",
+                                 "timestamp": "2026-12-02T15:43:38.118Z", "event_id": str(uuid.uuid4())}
+        self.attempt_override = {"helper_instance": self.helper_instance, "attempt_id": self.attempt_id, "settled": True,
+            "outcome": "transport_failed" if authoritative else "unknown_failed",
+            "terminal_source": "node_transport_error" if authoritative else "unclassified_error",
+            "transport_code": "ECONNRESET" if authoritative else None}
 
     def _connect(self):
         if self.gate_error:
@@ -130,6 +164,10 @@ class BrowserPoolTests(unittest.TestCase):
         return self.pool.dispatch(method, params or {}, actor)
 
     def lane(self, actor="actor-a"):
+        # Tests requesting an independent worker explicitly allocate it. A
+        # read-only status probe must not create durable actor affinity.
+        allocated = self.workspace(actor, "fixture-allocate-" + actor)
+        self.assertTrue(allocated["ok"], allocated)
         status = self.call("status", actor=actor)
         self.assertTrue(status["ok"], status)
         return self.pool._lanes[status["worker_id"]]
@@ -150,6 +188,30 @@ class BrowserPoolTests(unittest.TestCase):
             params.setdefault("url", "http://127.0.0.1/managed")
         return self.call("workspace", {"request_id": request, **params}, actor)
 
+    def canceled_source_fixture(self):
+        """Complete the real pool cancellation route with synthetic exit proof."""
+        from browser_workstation.pool_cancel import canceled_connection
+        source, approved = self.lane("actor-a"), self.lane("actor-b")
+        self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
+        source.backend.connection, source.backend.gate = "awaiting_authorization", "pending"
+        self.pool._refresh_connection(source, {})
+        cancel_calls = []
+        def cancel(**params):
+            cancel_calls.append(params)
+            proof = {"ok": True, "state": "canceled", "owned_helper_exit_verified": True, "reader_drained": True,
+                "helper_instance": params["expected_helper_instance"], "attempt_id": params["expected_attempt_id"],
+                "request_id": params["request_id"], "consent_granted": False, "replacement_started": False,
+                "browser_close_requested": False}
+            source.backend.connection_status = lambda: canceled_connection(proof)
+            return proof
+        source.backend.cancel_pending_connection = cancel
+        canceled = self.call("cancel_connection", {"worker_id": source.id, "expected_epoch": source.snapshot["epoch"],
+            "expected_helper_instance": source.backend.helper_instance, "expected_attempt_id": source.backend.attempt_id,
+            "request_id": "cancel-source"})
+        self.assertTrue(canceled["ok"], canceled)
+        self.assertEqual(len(cancel_calls), 1)
+        return source, approved
+
     def test_status_and_pool_status_do_not_connect(self):
         result = self.call("status")
         self.assertTrue(result["ok"], result)
@@ -157,6 +219,410 @@ class BrowserPoolTests(unittest.TestCase):
         self.assertTrue(self.call("pool_status")["ok"])
         self.assertEqual(self.browser.backends[0].calls, [])
         self.assertEqual(self.browser.backends[0].observe_count, 0)
+
+    def test_new_actor_status_does_not_allocate_or_pin_idle_workers(self):
+        for index in range(12):
+            self.assertTrue(self.call("status", actor="observer-" + str(index))["ok"])
+        self.assertEqual(len(self.pool._lanes), 1)
+        self.assertEqual(len(self.browser.backends), 1)
+        self.assertEqual(self.pool._db.execute("SELECT COUNT(*) FROM affinity").fetchone()[0], 0)
+        self.assertEqual(self.pool._db.execute("SELECT COUNT(*) FROM history").fetchone()[0], 0)
+        self.assertEqual(self.browser.backends[0].calls, [])
+
+    def test_new_actor_prefers_connected_worker_without_pending_gate(self):
+        first = self.call("list_pages", actor="actor-a")
+        self.assertTrue(first["ok"], first)
+        self.assertFalse(self.call("pool_status")["approval_pending"])
+        self.assertTrue(self.call("status", actor="actor-b")["ok"])
+        second = self.call("list_pages", actor="actor-b")
+        self.assertTrue(second["ok"], second)
+        self.assertEqual(second["worker_id"], first["worker_id"])
+        self.assertEqual(len(self.browser.backends), 1)
+        self.assertEqual(self.pool._db.execute("SELECT COUNT(*) FROM affinity").fetchone()[0], 2)
+        self.assertEqual(self.pool._db.execute("SELECT COUNT(*) FROM gates").fetchone()[0], 0)
+
+    def test_reused_connected_worker_keeps_actor_receipts_and_target_leases_separate(self):
+        first = self.call("list_pages", actor="actor-a")
+        second = self.call("list_pages", actor="actor-b")
+        self.assertEqual(first["worker_id"], second["worker_id"])
+        context = self.context("actor-a")
+        self.assertEqual(self.call("acquire", {"page_id": 1}, "actor-b")["error"]["code"], "TARGET_LEASE_BUSY")
+        result = self.click(context, "actor-a", "a-owned-action")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.call("receipt", {"request_id": "a-owned-action"}, "actor-b")["error"]["code"], "REQUEST_OWNER_MISMATCH")
+        self.assertTrue(self.call("release", {"page_id": 1, "lease_token": context["lease_token"]}, "actor-a")["ok"])
+        other = self.context("actor-b")
+        self.assertTrue(self.click(other, "actor-b", "b-owned-action")["ok"])
+        owners = [tuple(row) for row in self.pool._db.execute("SELECT request_id,actor FROM requests WHERE kind='action' ORDER BY request_id")]
+        self.assertEqual(owners, [("a-owned-action", "actor-a"), ("b-owned-action", "actor-b")])
+
+    def test_existing_idle_affinity_is_not_silently_reassigned_to_connected_worker(self):
+        first, second = self.lane("actor-a"), self.lane("actor-b")
+        self.assertNotEqual(first.id, second.id)
+        self.assertTrue(self.call("list_pages", actor="actor-a")["ok"])
+        status = self.call("status", actor="actor-b")
+        self.assertEqual(status["worker_id"], second.id)
+        self.assertEqual(status["browser_connection"]["browser_connection"], "idle")
+        self.assertEqual(self.call("list_pages", actor="actor-b")["worker_id"], second.id)
+
+    def test_legacy_status_only_affinity_reuses_approved_connection_on_inventory(self):
+        first = self.lane("actor-a")
+        # Reproduce an older version's status-only assignment, without a
+        # workspace request or any browser/input history.
+        with self.pool._lock:
+            old, error = self.pool._lane_for("legacy-observer", allocate=True)
+        self.assertIsNone(error)
+        self.assertNotEqual(first.id, old.id)
+        self.assertTrue(self.call("list_pages", actor="actor-a")["ok"])
+        self.assertEqual(self.call("status", actor="legacy-observer")["worker_id"], old.id)
+        result = self.call("list_pages", actor="legacy-observer")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["worker_id"], first.id)
+        self.assertEqual(old.backend.gate, "idle")
+        history = {row[0] for row in self.pool._db.execute("SELECT worker FROM history WHERE actor='legacy-observer'")}
+        self.assertEqual(history, {first.id, old.id})
+
+    def test_settled_transport_failure_reuses_approved_connection_and_keeps_receipt_route(self):
+        first, failed = self.lane("actor-a"), self.lane("actor-b")
+        self.assertTrue(self.call("list_pages", actor="actor-a")["ok"])
+        self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
+        context = self.context("actor-b")
+        self.assertTrue(self.click(context, "actor-b", "earlier-success")["ok"])
+        self.assertTrue(self.call("release", {"page_id": 1, "lease_token": context["lease_token"]}, "actor-b")["ok"])
+        failed.backend.terminal_transport_failure()
+        self.call("status", actor="actor-b")
+        result = self.call("list_pages", actor="actor-b")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["worker_id"], first.id)
+        receipt = self.call("receipt", {"request_id": "earlier-success"}, "actor-b")
+        self.assertTrue(receipt["ok"], receipt)
+        self.assertEqual(receipt["worker_id"], failed.id)
+        self.assertEqual(receipt["receipt"]["state"], "succeeded")
+        self.assertEqual(self.call("receipt", {"request_id": "earlier-success"}, "actor-a")["error"]["code"], "REQUEST_OWNER_MISMATCH")
+        self.assertEqual(failed.backend.gate, "failed")
+
+    def test_legacy_idle_affinity_does_not_move_past_pending_or_late_protected_evidence(self):
+        approved = self.lane("actor-a")
+        with self.pool._lock:
+            old, error = self.pool._lane_for("legacy-observer", allocate=True)
+        self.assertIsNone(error)
+        self.assertTrue(self.call("list_pages", actor="actor-a")["ok"])
+        self.assertNotEqual(approved.id, old.id)
+        self.assertEqual(self.call("status", actor="legacy-observer")["worker_id"], old.id)
+        self.assertTrue(self.pool._can_rebind_to_existing(old, "legacy-observer"))
+        initial = copy.deepcopy(old.connection)
+        for evidence in ({"pending_read_count": 1}, {"pending_approval_possible": True},
+                         {"late_terminal_notice_pending": True}, {"last_late_code": "ACCESS_DENIED"}):
+            with self.subTest(evidence=evidence):
+                old.connection = copy.deepcopy(initial)
+                old.connection["read_recovery"].update(evidence)
+                with self.pool._lock:
+                    selected, error = self.pool._lane_for("legacy-observer", allocate=True, prefer_existing=True)
+                self.assertIsNone(error)
+                self.assertEqual(selected.id, old.id)
+        self.assertEqual(old.backend.gate, "idle")
+
+    def test_explicit_transport_replacement_prefers_existing_connection_without_new_helper(self):
+        first, failed = self.lane("actor-a"), self.lane("actor-b")
+        self.assertTrue(self.call("list_pages", actor="actor-a")["ok"])
+        self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
+        failed.backend.terminal_transport_failure()
+        self.call("status", actor="actor-b")
+        count = len(self.browser.backends)
+        result = self.workspace("actor-b", "prefer-existing-repair", replace_unhealthy=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["worker_id"], first.id)
+        self.assertEqual(len(self.browser.backends), count)
+        self.assertFalse(failed.backend.closed)
+
+    def test_settled_failed_source_with_unknown_receipt_rebinds_without_erasing_target_fence(self):
+        approved, failed = self.lane("actor-a"), self.lane("actor-b")
+        self.assertTrue(self.call("list_pages", actor="actor-a")["ok"])
+        self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
+        context = self.context("actor-b")
+        failed.backend.execute_error = BrowserError("transport_error", "fixture lost acknowledgement", ambiguous=True)
+        unknown = self.click(context, "actor-b", "retain-original-unknown")
+        self.assertEqual(unknown["receipt"]["state"], "unknown")
+        self.assertTrue(self.call("release", {"page_id": 1, "lease_token": context["lease_token"]}, "actor-b")["ok"])
+        failed.backend.execute_error = None
+        failed.backend.terminal_transport_failure()
+        self.call("status", actor="actor-b")
+        count = len(self.browser.backends)
+        inventory = self.call("list_pages", actor="actor-b")
+        self.assertTrue(inventory["ok"], inventory)
+        self.assertEqual(inventory["worker_id"], approved.id)
+        self.assertEqual(len(self.browser.backends), count)
+        receipt = self.call("receipt", {"request_id": "retain-original-unknown"}, "actor-b")
+        self.assertTrue(receipt["ok"], receipt)
+        self.assertEqual(receipt["worker_id"], failed.id)
+        self.assertEqual(receipt["receipt"]["state"], "unknown")
+        self.assertEqual(self.call("receipt", {"request_id": "retain-original-unknown"}, "actor-a")["error"]["code"],
+                         "REQUEST_OWNER_MISMATCH")
+        self.assertEqual(self.call("acquire", {"page_id": 1}, "actor-b")["error"]["code"], "TARGET_UNSETTLED")
+        replay = self.click(context, "actor-b", "retain-original-unknown")
+        self.assertFalse(replay["ok"], replay)
+        self.assertTrue(replay["replayed"], replay)
+        self.assertEqual(replay["receipt"]["state"], "unknown")
+        self.assertEqual(replay["worker_id"], failed.id)
+        self.assertEqual([operation for operation, _, _ in failed.backend.calls], ["click"])
+        opened = self.call("open_page", {"url": "http://127.0.0.1/independent-after-loss",
+            "expected_epoch": inventory["epoch"], "request_id": "open-after-settled-loss"}, "actor-b")
+        self.assertTrue(opened["ok"], opened)
+        other = self.context("actor-b", 2)
+        moved = self.call("navigate", {**other, "url": "http://127.0.0.1/independent-after-loss-next",
+            "request_id": "move-after-settled-loss"}, "actor-b")
+        self.assertTrue(moved["ok"], moved)
+        self.assertFalse(failed.backend.closed)
+
+    def test_protected_actor_cannot_rebind_to_other_connected_worker(self):
+        first, protected = self.lane("actor-a"), self.lane("actor-b")
+        self.assertTrue(self.call("list_pages", actor="actor-a")["ok"])
+        protected.backend.gate_error = "policy_denied"
+        self.assertFalse(self.call("list_pages", actor="actor-b")["ok"])
+        result = self.call("list_pages", actor="actor-b")
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"]["code"], "POOL_APPROVAL_PENDING")
+        self.assertEqual(self.call("status", actor="actor-b")["worker_id"], protected.id)
+        self.assertEqual(protected.stop_code, "POLICY_DENIED")
+
+    def test_actor_with_pending_consent_is_not_reassigned_to_other_connected_worker(self):
+        first, second = self.lane("actor-a"), self.lane("actor-b")
+        self.assertTrue(self.call("list_pages", actor="actor-a")["ok"])
+        second.backend.gate_error = "consent_required"
+        self.assertFalse(self.call("list_pages", actor="actor-b")["ok"])
+        retry = self.call("list_pages", actor="actor-b")
+        self.assertEqual(retry["error"]["code"], "POOL_APPROVAL_PENDING")
+        self.assertEqual(self.call("status", actor="actor-b")["worker_id"], second.id)
+        self.assertEqual(second.backend.gate, "pending")
+        self.assertTrue(self.call("list_pages", actor="actor-a")["ok"])
+
+    def test_connected_worker_with_old_unknown_receipt_reuses_connection_and_fences_target(self):
+        first = self.call("list_pages", actor="actor-a")
+        target = self.browser.pages[1]["target_id"]
+        self.pool._db.execute("INSERT INTO requests(request_id,actor,worker,operation,kind,state,target_id) "
+            "VALUES('retained-unknown','actor-a',?,'click','action','unknown',?)", (first["worker_id"], target))
+        second = self.call("list_pages", actor="actor-b")
+        self.assertTrue(second["ok"], second)
+        self.assertEqual(first["worker_id"], second["worker_id"])
+        self.assertEqual(len(self.browser.backends), 1)
+        self.assertEqual(self.call("acquire", {"page_id": 1}, "actor-b")["error"]["code"], "TARGET_UNSETTLED")
+        opened = self.call("open_page", {"url": "http://127.0.0.1/independent", "request_id": "b-new-target",
+            "expected_epoch": second["epoch"]}, "actor-b")
+        self.assertTrue(opened["ok"], opened)
+        context = self.context("actor-b", 2)
+        moved = self.call("navigate", {**context, "url": "http://127.0.0.1/independent-next", "request_id": "b-target-action"}, "actor-b")
+        self.assertTrue(moved["ok"], moved)
+        self.assertEqual(self.pool._db.execute("SELECT actor,state FROM requests WHERE request_id='retained-unknown'").fetchone()[:],
+                         ("actor-a", "unknown"))
+
+    def test_connected_worker_with_pending_backend_read_waits_without_new_connection(self):
+        first = self.call("list_pages", actor="actor-a")
+        lane = self.pool._lanes[first["worker_id"]]
+        lane.backend.health["pending_read_count"] = 1
+        self.pool._refresh_connection(lane, {})
+        second = self.call("list_pages", actor="actor-b")
+        self.assertFalse(second["ok"], second)
+        self.assertEqual(second["error"]["code"], "WORKER_BUSY")
+        self.assertEqual(len(self.browser.backends), 1)
+        self.assertEqual(self.call("pool_status", actor="actor-b")["worker_id"], first["worker_id"])
+        self.assertEqual(lane.backend.health["pending_read_count"], 1)
+        lane.backend.health["pending_read_count"] = 0
+        self.call("status", actor="actor-b")
+        self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
+
+    def test_new_actor_reuses_leased_connection_but_only_operates_an_independent_tab(self):
+        first = self.call("list_pages", actor="actor-a")
+        owned = self.context("actor-a", 1)
+        target = self.browser.pages[1]["target_id"]
+        second = self.call("list_pages", actor="actor-b")
+        self.assertTrue(second["ok"], second)
+        self.assertEqual(second["worker_id"], first["worker_id"])
+        self.assertEqual(len(self.browser.backends), 1)
+        self.assertEqual(self.call("acquire", {"page_id": 1}, "actor-b")["error"]["code"], "TARGET_LEASE_BUSY")
+        opened = self.call("open_page", {"url": "http://127.0.0.1/other-tab", "request_id": "b-open-tab",
+            "expected_epoch": second["epoch"]}, "actor-b")
+        self.assertTrue(opened["ok"], opened)
+        other = self.context("actor-b", 2)
+        result = self.call("navigate", {**other, "url": "http://127.0.0.1/other-next", "request_id": "b-navigate-tab"}, "actor-b")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.pool._leases[target]["actor"], "actor-a")
+        self.assertEqual(self.pool._leases[target]["token"], owned["lease_token"])
+        self.assertTrue(self.click(owned, "actor-a", "a-independent-completion")["ok"])
+        self.assertEqual(len(self.browser.backends), 1)
+
+    def test_new_actor_waits_for_busy_approved_connection_without_second_helper(self):
+        first = self.call("list_pages", actor="actor-a")
+        lane = self.pool._lanes[first["worker_id"]]
+        lane.backend.block_reads = True
+        completed = []
+        thread = threading.Thread(target=lambda: completed.append(self.call("list_pages", actor="actor-a")))
+        thread.start()
+        try:
+            self.assertTrue(lane.backend.entered.wait(2))
+            self.assertTrue(self.call("status", actor="actor-b")["worker_busy"])
+            waiting = self.call("list_pages", actor="actor-b")
+            self.assertEqual(waiting["error"]["code"], "WORKER_BUSY")
+            self.assertEqual(len(self.browser.backends), 1)
+            self.assertEqual(self.call("pool_status", actor="actor-b")["worker_id"], first["worker_id"])
+        finally:
+            lane.backend.unblock.set()
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(completed[0]["ok"])
+        self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
+        self.assertEqual(len(self.browser.backends), 1)
+
+    def test_explicit_independent_window_can_allocate_while_connected_worker_busy(self):
+        first = self.call("list_pages", actor="actor-a")
+        lane = self.pool._lanes[first["worker_id"]]
+        lane.backend.block_reads = True
+        thread = threading.Thread(target=lambda: self.call("list_pages", actor="actor-a"))
+        thread.start()
+        try:
+            self.assertTrue(lane.backend.entered.wait(2))
+            separate = self.workspace("actor-b", "independent-window", new_window=True)
+            self.assertTrue(separate["ok"], separate)
+            self.assertNotEqual(separate["worker_id"], first["worker_id"])
+            self.assertEqual(len(self.browser.backends), 2)
+        finally:
+            lane.backend.unblock.set()
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+
+    def test_explicit_canceled_replacement_prefers_approved_sibling_with_live_tab_lease(self):
+        source, approved = self.canceled_source_fixture()
+        context = self.context("actor-b")
+        count = len(self.browser.backends)
+        self.assertEqual(self.call("list_pages")["error"]["code"], "CONNECTION_CANCELED")
+        self.assertEqual(self.workspace("actor-a", "not-a-replacement")["worker_id"], source.id)
+        chosen = self.workspace("actor-a", "explicit-canceled-replacement", replace_unhealthy=True)
+        self.assertTrue(chosen["ok"], chosen)
+        self.assertEqual(chosen["worker_id"], approved.id)
+        self.assertEqual(len(self.browser.backends), count)
+        self.assertTrue(self.call("list_pages")["ok"])
+        self.assertEqual(self.call("acquire", {"page_id": 1})["error"]["code"], "TARGET_LEASE_BUSY")
+        self.assertTrue(self.click(context, "actor-b", "approved-owner-action")["ok"])
+        self.assertEqual(source.connection["browser_connection"], "canceled")
+        self.assertEqual(source.backend.calls, [])
+        receipt = self.call("receipt", {"request_id": "cancel-source"})
+        self.assertTrue(receipt["ok"], receipt)
+        self.assertEqual(receipt["worker_id"], source.id)
+        self.assertEqual(receipt["result"]["state"], "canceled")
+
+    def test_explicit_canceled_replacement_waits_for_busy_approved_sibling(self):
+        source, approved = self.canceled_source_fixture()
+        count = len(self.browser.backends)
+        approved.backend.block_reads = True
+        thread = threading.Thread(target=lambda: self.call("list_pages", actor="actor-b"))
+        thread.start()
+        try:
+            self.assertTrue(approved.backend.entered.wait(2))
+            waiting = self.workspace("actor-a", "canceled-wait-for-approved", replace_unhealthy=True)
+            self.assertEqual(waiting["error"]["code"], "WORKER_BUSY")
+            self.assertEqual(self.call("pool_status")["worker_id"], approved.id)
+            self.assertEqual(len(self.browser.backends), count)
+            self.assertEqual(self.call("list_pages")["error"]["code"], "WORKER_BUSY")
+        finally:
+            approved.backend.unblock.set()
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(self.call("list_pages")["ok"])
+        self.assertEqual(source.connection["browser_connection"], "canceled")
+        self.assertEqual(source.backend.calls, [])
+
+    def test_explicit_canceled_replacement_can_request_independent_window_while_sibling_busy(self):
+        source, approved = self.canceled_source_fixture()
+        count = len(self.browser.backends)
+        approved.backend.block_reads = True
+        thread = threading.Thread(target=lambda: self.call("list_pages", actor="actor-b"))
+        thread.start()
+        try:
+            self.assertTrue(approved.backend.entered.wait(2))
+            chosen = self.workspace("actor-a", "canceled-independent-window", replace_unhealthy=True, new_window=True)
+            self.assertTrue(chosen["ok"], chosen)
+            self.assertNotIn(chosen["worker_id"], (source.id, approved.id))
+            self.assertEqual(len(self.browser.backends), count + 1)
+            self.assertEqual(source.backend.calls, [])
+        finally:
+            approved.backend.unblock.set()
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+
+    def test_canceled_replacement_requires_matching_durable_exit_proof(self):
+        source, _ = self.canceled_source_fixture()
+        count = len(self.browser.backends)
+        row = self.pool._db.execute("SELECT result_json FROM requests WHERE request_id='cancel-source'").fetchone()[0]
+        original = json.loads(row)
+        for index, (key, value) in enumerate((("owned_helper_exit_verified", False), ("reader_drained", False),
+                ("consent_granted", True), ("helper_instance", str(uuid.uuid4())), ("attempt_id", str(uuid.uuid4())),
+                ("worker_id", "other-worker"), ("request_id", "other-request"))):
+            with self.subTest(key=key):
+                self.pool._db.execute("UPDATE requests SET result_json=? WHERE request_id='cancel-source'",
+                    (json.dumps({**original, key: value}),))
+                rejected = self.workspace("actor-a", "canceled-bad-proof-" + str(index), replace_unhealthy=True)
+                self.assertEqual(rejected["error"]["code"], "CANCELED_SOURCE_UNPROVEN")
+                self.assertEqual(len(self.browser.backends), count)
+                self.assertEqual(self.call("pool_status")["worker_id"], source.id)
+        self.pool._db.execute("UPDATE requests SET result_json=? WHERE request_id='cancel-source'", (row,))
+
+    def test_canceled_replacement_preserves_pending_and_protected_source_fences(self):
+        source, _ = self.canceled_source_fixture()
+        count = len(self.browser.backends)
+        original = copy.deepcopy(source.connection)
+        cases = ({"pending_read_count": 1}, {"pending_approval_possible": True},
+                 {"late_terminal_notice_pending": True}, {"last_late_code": "ACCESS_DENIED"})
+        for index, evidence in enumerate(cases):
+            with self.subTest(evidence=evidence):
+                source.connection = copy.deepcopy(original)
+                source.connection["read_recovery"].update(evidence)
+                rejected = self.workspace("actor-a", "canceled-late-evidence-" + str(index), replace_unhealthy=True)
+                self.assertEqual(rejected["error"]["code"], "CANCELED_SOURCE_UNPROVEN")
+        source.connection = copy.deepcopy(original)
+        source.connection["connection_gate"]["cancellation"] = {"late_failure_subtype": "explicit_denial"}
+        rejected = self.workspace("actor-a", "canceled-late-denial", replace_unhealthy=True)
+        self.assertEqual(rejected["error"]["code"], "CANCELED_SOURCE_UNPROVEN")
+        source.connection = copy.deepcopy(original)
+        source.stop_code = "ACCESS_DENIED"
+        rejected = self.workspace("actor-a", "canceled-protected-source", replace_unhealthy=True)
+        self.assertEqual(rejected["error"]["code"], "POOL_APPROVAL_PENDING")
+        self.assertEqual(source.stop_code, "ACCESS_DENIED")
+        self.assertEqual(len(self.browser.backends), count)
+        self.assertEqual(self.call("pool_status")["worker_id"], source.id)
+
+    def test_canceled_replacement_preserves_source_lease_and_uncertain_work(self):
+        source, _ = self.canceled_source_fixture()
+        count = len(self.browser.backends)
+        lease = {"actor": "actor-a", "worker": source.id, "page_id": 1, "token": "fixture-lease", "expires": self.clock() + 60}
+        self.pool._leases["fixture-target"] = lease
+        rejected = self.workspace("actor-a", "canceled-source-lease", replace_unhealthy=True)
+        self.assertEqual(rejected["error"]["code"], "CANCELED_SOURCE_UNPROVEN")
+        self.assertEqual(self.pool._leases.pop("fixture-target"), lease)
+        self.pool._db.execute("INSERT INTO requests(request_id,actor,worker,operation,kind,state,target_id) "
+            "VALUES('canceled-old-unknown','actor-a',?,'click','action','unknown','fixture-target')", (source.id,))
+        rejected = self.workspace("actor-a", "canceled-source-unknown", replace_unhealthy=True)
+        self.assertEqual(rejected["error"]["code"], "CANCELED_SOURCE_UNPROVEN")
+        self.assertEqual(self.pool._db.execute("SELECT state FROM requests WHERE request_id='canceled-old-unknown'").fetchone()[0], "unknown")
+        self.assertEqual(len(self.browser.backends), count)
+
+    def test_canceled_source_explicit_reuse_and_receipts_survive_coordinator_restart(self):
+        source, approved = self.canceled_source_fixture()
+        source_id, approved_id = source.id, approved.id
+        self.pool.close()
+        self.pool = self.create_pool()
+        source = self.pool._lanes[source_id]
+        count = len(self.browser.backends)
+        self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
+        self.assertEqual(self.call("status")["browser_connection"]["browser_connection"], "canceled")
+        self.assertEqual(self.call("list_pages")["error"]["code"], "CONNECTION_CANCELED")
+        chosen = self.workspace("actor-a", "canceled-reuse-after-restart", replace_unhealthy=True)
+        self.assertTrue(chosen["ok"], chosen)
+        self.assertEqual(chosen["worker_id"], approved_id)
+        self.assertEqual(len(self.browser.backends), count)
+        self.assertEqual(source.backend.gate, "idle")
+        self.assertEqual(source.backend.calls, [])
+        receipt = self.call("receipt", {"request_id": "cancel-source"})
+        self.assertTrue(receipt["ok"], receipt)
+        self.assertEqual(receipt["worker_id"], source_id)
 
     def test_affinity_and_journals_survive_restart(self):
         a = self.lane("actor-a").id
@@ -421,13 +887,12 @@ class BrowserPoolTests(unittest.TestCase):
         self.assertTrue(self.call("receipt", {"request_id": "-.legacy_request:1"})["ok"])
 
     def test_preflight_rejected_request_cannot_skip_later_shared_target_fence(self):
-        a = self.lane()
+        a, b = self.lane(), self.lane("actor-b")
         context = self.context()
         rejected = self.call("click", {**context, "expected_epoch": "invalid-epoch", "request_id": "rejected",
                                       "target": {"role": "button", "name": "Submit"}})
         self.assertFalse(rejected["ok"])
         self.call("release", {"page_id": 1, "lease_token": context["lease_token"]})
-        b = self.lane("actor-b")
         other_context = self.context("actor-b")
         b.backend.execute_error = BrowserError("transport_error", "fixture", ambiguous=True)
         self.assertFalse(self.click(other_context, "actor-b", "unsettled-other")["ok"])
@@ -541,11 +1006,269 @@ class BrowserPoolTests(unittest.TestCase):
         self.assertFalse(self.call("pool_status")["approval_pending"])
         self.assertTrue(self.workspace("actor-b", "after-consent")["ok"])
 
+    def pending_lane(self, actor="actor-a"):
+        lane = self.lane(actor)
+        lane.backend.gate_error = "consent_required"
+        self.assertFalse(self.call("list_pages", actor=actor)["ok"])
+        self.assertEqual(lane.stop_code, "CONSENT_REQUIRED")
+        return lane
+
+    def test_foreign_pool_status_refreshes_same_pending_attempt_to_connected(self):
+        lane = self.pending_lane()
+        identity = dict(lane.gate_provenance)
+        lane.backend.gate_error = None
+        lane.backend.connection = lane.backend.gate = "connected"
+        count = len(self.browser.backends)
+        status = self.call("pool_status", actor="foreign-observer")
+        self.assertFalse(status["approval_pending"], status)
+        self.assertEqual(status["blocking_workers"], [])
+        self.assertEqual(len(self.browser.backends), count)
+        self.assertEqual(lane.gate_refresh_reason, "same_attempt_connected")
+        self.assertEqual(lane.controller._db.execute("SELECT COUNT(*) FROM actions").fetchone()[0], 0)
+        self.assertEqual(self.pool._db.execute("SELECT COUNT(*) FROM gates").fetchone()[0], 0)
+        event = json.loads(self.pool._db.execute("SELECT evidence_json FROM gate_events").fetchone()[0])
+        self.assertEqual(event["previous"]["attempt_id"], identity["attempt_id"])
+        self.assertFalse(event["authorization_granted"])
+
+    def test_foreign_status_retires_proven_failed_attempt_but_preserves_unknown_actions(self):
+        lane = self.pending_lane()
+        self.pool._db.execute("INSERT INTO requests(request_id,actor,worker,operation,kind,state,target_id) VALUES('earlier-unknown','actor-a',?,'click','action','unknown',?)",
+                             (lane.id, self.browser.pages[1]["target_id"]))
+        lane.backend.terminal_transport_failure()
+        status = self.call("pool_status", actor="foreign-observer")
+        self.assertFalse(status["approval_pending"], status)
+        self.assertEqual(lane.gate_refresh_reason, "same_attempt_transport_failed")
+        self.assertTrue(lane.unhealthy)
+        self.assertEqual(self.pool._db.execute("SELECT state FROM requests WHERE request_id='earlier-unknown'").fetchone()[0], "unknown")
+        event = json.loads(self.pool._db.execute("SELECT evidence_json FROM gate_events").fetchone()[0])
+        self.assertFalse(event["actions_reconciled"])
+        self.assertEqual(event["terminal_source"], "node_transport_error")
+        self.assertTrue(self.workspace("actor-b", "new-after-ended-consent")["ok"])
+        self.assertEqual(lane.backend.gate, "failed")
+
+    def test_actual_pending_gate_reports_worker_freshness_without_new_connection(self):
+        lane = self.pending_lane()
+        count = len(self.browser.backends)
+        status = self.call("pool_status", actor="foreign-observer")
+        self.assertTrue(status["approval_pending"])
+        blocker = status["blocking_workers"][0]
+        self.assertEqual(blocker["worker_id"], lane.id)
+        self.assertTrue(blocker["gate_fresh"])
+        self.assertEqual(blocker["refresh_reason"], "approval_still_pending")
+        self.assertEqual(blocker["age_seconds"], 0)
+        blocked = self.workspace("new-actor", "must-stay-one-attempt", new_window=True)
+        self.assertEqual(blocked["error"]["code"], "POOL_APPROVAL_PENDING")
+        self.assertEqual(blocked["blocking_workers"][0]["worker_id"], lane.id)
+        self.assertEqual(len(self.browser.backends), count)
+        self.assertEqual(lane.backend.window_calls, 0)
+
+    def test_cached_connected_idle_missing_and_timeout_do_not_retire_pending(self):
+        lane = self.pending_lane()
+        lane.backend.connection = lane.backend.gate = "connected"
+        lane.backend.gate_fresh = False
+        self.assertTrue(self.call("pool_status", actor="foreign")["approval_pending"])
+        lane.backend.connection = lane.backend.gate = "idle"
+        lane.backend.gate_fresh = True
+        self.assertTrue(self.call("pool_status", actor="foreign")["approval_pending"])
+        status_fn = lane.backend.connection_status
+        lane.backend.connection_status = lambda: None
+        self.assertTrue(self.call("pool_status", actor="foreign")["approval_pending"])
+        def timeout():
+            raise BrowserError("read_timeout", "fixture status timed out")
+        lane.backend.connection_status = timeout
+        self.assertTrue(self.call("pool_status", actor="foreign")["approval_pending"])
+        lane.backend.connection_status = status_fn
+        self.assertEqual(lane.stop_code, "CONSENT_REQUIRED")
+        self.assertEqual(self.pool._db.execute("SELECT COUNT(*) FROM gate_events").fetchone()[0], 0)
+
+    def test_generic_connection_failure_is_not_proof_the_consent_attempt_ended(self):
+        lane = self.pending_lane()
+        lane.backend.terminal_transport_failure(authoritative=False)
+        status = self.call("pool_status", actor="foreign")
+        self.assertTrue(status["approval_pending"])
+        self.assertEqual(status["blocking_workers"][0]["refresh_reason"], "terminal_failure_not_proven_transport")
+
+    def test_terminal_proof_must_match_original_helper_and_attempt(self):
+        lane = self.pending_lane()
+        lane.backend.terminal_transport_failure()
+        actual = dict(lane.backend.attempt_override)
+        for field in ("helper_instance", "attempt_id"):
+            with self.subTest(field=field):
+                lane.backend.attempt_override = {**actual, field: str(uuid.uuid4())}
+                status = self.call("pool_status", actor="foreign")
+                self.assertTrue(status["approval_pending"])
+                self.assertEqual(status["blocking_workers"][0]["refresh_reason"], "attempt_identity_mismatch")
+        lane.backend.attempt_override = actual
+        self.assertFalse(self.call("pool_status", actor="foreign")["approval_pending"])
+
+    def test_terminal_gate_does_not_retire_while_handlers_or_approval_are_unsettled(self):
+        lane = self.pending_lane()
+        lane.backend.terminal_transport_failure()
+        initial_health = dict(lane.backend.health)
+        for field, value in (("pending_read_count", 1), ("outstanding_request_count", 1), ("active_caller_count", 1),
+                             ("unsettled_dispatch_count", 1), ("pending_approval_possible", True),
+                             ("late_terminal_notice_pending", True), ("pending_read_count", False)):
+            with self.subTest(field=field, value=value):
+                lane.backend.health = {**initial_health, field: value}
+                self.assertTrue(self.call("pool_status", actor="foreign")["approval_pending"])
+        lane.backend.health = initial_health
+        lane.backend.gate_deferred = True
+        self.assertTrue(self.call("pool_status", actor="foreign")["approval_pending"])
+        lane.backend.gate_deferred = False
+        self.assertFalse(self.call("pool_status", actor="foreign")["approval_pending"])
+
+    def test_auth_and_late_denial_override_consent_and_remain_sticky(self):
+        lane = self.pending_lane()
+        lane.backend.terminal_transport_failure()
+        lane.backend.failure_evidence["subtype"] = "authentication_required"
+        status = self.call("pool_status", actor="foreign")
+        self.assertEqual(status["blocking_workers"][0]["code"], "AUTH_REQUIRED")
+        lane.backend.failure_evidence = None
+        lane.backend.attempt_override = None
+        lane.backend.connection = lane.backend.gate = "connected"
+        lane.backend.health["last_late_code"] = "policy_denied"
+        status = self.call("pool_status", actor="foreign")
+        self.assertEqual(status["blocking_workers"][0]["code"], "POLICY_DENIED")
+        lane.backend.health["last_late_code"] = None
+        self.pool._refresh_connection(lane, {"error": {"code": "CONSENT_REQUIRED"}})
+        self.assertEqual(lane.stop_code, "POLICY_DENIED")
+
+    def test_global_denial_has_priority_over_an_earlier_pending_worker(self):
+        a, b = self.lane(), self.lane("actor-b")
+        self.call("list_pages", actor="actor-b")
+        a.backend.gate_error = "consent_required"
+        self.call("list_pages")
+        b.backend.read_failures.append(BrowserError("policy_denied", "fixture"))
+        self.call("list_pages", actor="actor-b")
+        status = self.call("pool_status", actor="foreign")
+        self.assertEqual(status["blocking_workers"][0]["worker_id"], b.id)
+        self.assertEqual(status["blocking_workers"][0]["code"], "POLICY_DENIED")
+        self.assertEqual(self.pool._gate(), b.id)
+
+    def test_consent_attempt_provenance_survives_restart_without_idle_success_inference(self):
+        lane = self.pending_lane()
+        original = dict(lane.gate_provenance)
+        self.assertIn("helper_instance", original)
+        self.assertIn("attempt_id", original)
+        self.pool.close()
+        self.pool = self.create_pool()
+        status = self.call("pool_status", actor="foreign")
+        restored = self.pool._lanes[lane.id]
+        self.assertTrue(status["approval_pending"])
+        self.assertEqual(restored.gate_provenance, original)
+        restored.backend.connection = restored.backend.gate = "connected"
+        self.assertTrue(self.call("pool_status", actor="foreign")["approval_pending"])
+        self.assertEqual(restored.gate_refresh_reason, "attempt_identity_mismatch")
+
+    def test_foreign_diagnostic_skips_busy_worker_and_holds_no_global_mutex(self):
+        a, b = self.lane(), self.lane("actor-b")
+        self.call("list_pages", actor="actor-b")
+        a.backend.gate_error = "consent_required"
+        self.call("list_pages")
+        original_status = a.backend.connection_status
+        entered, release, result = threading.Event(), threading.Event(), []
+        def delayed_status():
+            entered.set()
+            release.wait(5)
+            return original_status()
+        a.backend.connection_status = delayed_status
+        thread = threading.Thread(target=lambda: result.append(self.call("pool_status", actor="foreign")))
+        thread.start()
+        self.assertTrue(entered.wait(2))
+        start = time.monotonic()
+        self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
+        cached = self.call("status")
+        self.assertTrue(cached["gate_refreshing"])
+        self.assertLess(time.monotonic() - start, 1)
+        release.set()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(result[0]["approval_pending"])
+
+    def test_gate_diagnostic_refresh_budget_is_two_workers_with_round_robin(self):
+        self.pool.max_workers = 6
+        lanes = [self.lane("actor-" + str(index)) for index in range(4)]
+        for lane in lanes:
+            lane.backend.connection, lane.backend.gate = "awaiting_authorization", "pending"
+            self.pool._refresh_connection(lane, {"error": {"code": "CONSENT_REQUIRED"}})
+        before = [lane.backend.status_calls for lane in lanes]
+        self.call("pool_status", actor="foreign")
+        after = [lane.backend.status_calls for lane in lanes]
+        self.assertEqual(sum(after[i] - before[i] for i in range(4)), 2)
+        self.call("pool_status", actor="foreign")
+        self.assertEqual([lane.backend.status_calls - before[index] for index, lane in enumerate(lanes)], [1, 1, 1, 1])
+
+    def stage_legacy_pool_migration(self):
+        self.clock.value = datetime.fromisoformat("2026-12-02T18:00:00+00:00").timestamp()
+        lane = self.lane()
+        lane.controller._db.execute("INSERT INTO actions(request_id,client_id,operation,page_id,state,created,updated,target_id) "
+            "VALUES('preserved-unknown','actor-a','click',1,'unknown',1,2,?)", (self.browser.pages[1]["target_id"],))
+        self.pool._synchronize(lane)
+        before = [tuple(row) for row in lane.controller._db.execute("SELECT * FROM actions ORDER BY request_id")]
+        self.pool.close()
+        connection = sqlite3.connect(Path(self.temp.name) / "pool.sqlite")
+        try:
+            # Model the actual 0.5.0 two-column gate schema, not a modern marker.
+            connection.executescript("DROP TABLE gates; CREATE TABLE gates(worker TEXT PRIMARY KEY,code TEXT NOT NULL); "
+                "INSERT INTO gates VALUES('primary','CONSENT_REQUIRED');")
+            connection.commit()
+        finally:
+            connection.close()
+        proof = {"schema_version": 1, "worker_id": "primary", "old_backend_epoch": "old-backend-1",
+            "diagnostic_observed_at": "2026-12-02T17:59:40Z",
+            "connection": {"browser_connection": "reconnect_required",
+                "connection_gate": {"state": "failed", "fresh": True, "attempt_count": 1,
+                    "deferred_for_pending_handler": False, "failure": {"subtype": "endpoint_unavailable",
+                        "phase": "connection_attempt", "timestamp": "2026-12-02T17:59:00.500Z",
+                        "event_id": "11111111-1111-1111-1111-111111111111"}},
+                "read_recovery": {"state": "ready", "pending_read_count": 0, "outstanding_request_count": 0,
+                    "active_caller_count": 0, "unsettled_dispatch_count": 0, "pending_approval_possible": False,
+                    "late_terminal_notice_pending": False, "last_late_code": None}},
+            "helper_exit": {"pid": 100, "parent_pid": 50, "created_at": "2026-12-02T17:00:00Z",
+                "command_sha256": "a" * 64, "executable_path_sha256": "b" * 64,
+                "before_alive_verified": True, "exit_verified": True, "exit_observed_at": "2026-12-02T17:59:50Z"},
+            "chrome_exit": {"authorization": "explicit_user_restart", "pid": 101,
+                "created_at": "2026-12-02T17:00:00Z", "exit_verified": True,
+                "exit_window_start": "2026-12-02T17:59:00.200Z", "exit_window_end": "2026-12-02T17:59:00.800Z"}}
+        staged = prepare_migration(self.temp.name, "primary", proof, now=self.clock.value)
+        return before, staged
+
+    def test_actual_pool_startup_consumes_bound_legacy_receipt_before_journal_synchronization(self):
+        before, staged = self.stage_legacy_pool_migration()
+        self.pool = self.create_pool()
+        result = self.call("pool_status", actor="fresh-operator")
+        self.assertEqual(result["legacy_gate_migration"]["applied"], 1, result)
+        self.assertEqual(result["legacy_gate_migration"]["rejected_count"], 0)
+        self.assertFalse(result["approval_pending"])
+        self.assertFalse(result["legacy_gate_migration"]["consent_granted"])
+        after = [tuple(row) for row in self.pool._lanes["primary"].controller._db.execute("SELECT * FROM actions ORDER BY request_id")]
+        self.assertEqual(after, before)
+        self.assertEqual(self.pool._db.execute("SELECT state FROM requests WHERE request_id='preserved-unknown'").fetchone()[0], "unknown")
+        self.assertTrue(Path(staged["path"]).is_file())
+        self.assertTrue(all(backend.calls == [] for backend in self.browser.backends))
+
+    def test_actual_pool_startup_rejects_changed_binding_and_retains_legacy_stop(self):
+        before, staged = self.stage_legacy_pool_migration()
+        connection = sqlite3.connect(Path(self.temp.name) / "pool.sqlite")
+        try:
+            connection.execute("UPDATE requests SET state='rejected' WHERE request_id='preserved-unknown'")
+            connection.commit()
+        finally:
+            connection.close()
+        self.pool = self.create_pool()
+        result = self.call("pool_status", actor="fresh-operator")
+        self.assertEqual(result["legacy_gate_migration"]["applied"], 0)
+        self.assertEqual(result["legacy_gate_migration"]["rejected_count"], 1)
+        self.assertTrue(result["approval_pending"])
+        self.assertEqual(result["blocking_workers"][0]["provenance"], "legacy_unattributed")
+        after = [tuple(row) for row in self.pool._lanes["primary"].controller._db.execute("SELECT * FROM actions ORDER BY request_id")]
+        self.assertEqual(after, before)
+
     def test_window_retirement_holds_global_target_fence(self):
         self.pool.max_windows = 1
         a = self.lane("actor-a")
-        old = self.workspace("actor-a", "old-window", new_window=True)
         self.lane("actor-c")
+        old = self.workspace("actor-a", "old-window", new_window=True)
         self.call("list_pages", actor="actor-c")
         close = a.backend.close_managed_window
         entered, release = threading.Event(), threading.Event()
@@ -673,14 +1396,23 @@ class OwnedChromePoolTests(unittest.TestCase):
             def factory(settings):
                 backend = GoogleBackend(settings)
                 if backends:
-                    backend._browser_url = backends[0]._browser_url
-                    backend._launch_browser = Mock()
+                    # Allocation is now explicit and can precede the first
+                    # helper's launch. Resolve its owned-browser endpoint only
+                    # when this independent helper actually connects.
+                    def attach_existing():
+                        backend._browser_url = backends[0]._browser_url
+                        self.assertIsNotNone(backend._browser_url)
+                    backend._launch_browser = attach_existing
                 backends.append(backend)
                 return backend
             pool = PoolSupervisor(config, backend_factory=factory)
             def call(method, params=None, actor="owned-a"):
                 return pool.dispatch(method, params or {}, actor)
             try:
+                # Allocate two independent workers before either connects. A
+                # fresh actor otherwise deliberately reuses a quiet connection.
+                self.assertTrue(call("workspace", {"request_id": "owned-a-allocation"})["ok"])
+                self.assertTrue(call("workspace", {"request_id": "owned-b-allocation"}, "owned-b")["ok"])
                 window = call("workspace", {"request_id": "owned-window", "new_window": True, "url": fixture.origin + "/fixture"})
                 self.assertTrue(window["ok"], window)
                 first = backends[0]
@@ -689,8 +1421,16 @@ class OwnedChromePoolTests(unittest.TestCase):
                 observed = call("observe", {"page_id": window["page_id"]})
                 self.assertTrue(observed["ok"], observed)
                 self.assertEqual(observed["page"]["target_id"], window["target_id"])
+                count = len(backends)
+                self.assertTrue(call("status", actor="fresh-observer")["ok"])
+                reused = call("list_pages", actor="fresh-observer")
+                self.assertTrue(reused["ok"], reused)
+                self.assertEqual(reused["worker_id"], window["worker_id"])
+                self.assertEqual(len(backends), count)
+                self.assertIsNone(backends[1]._rpc)
                 call("status", actor="owned-b")
-                self.assertTrue(call("list_pages", actor="owned-b")["ok"])
+                independent = call("list_pages", actor="owned-b")
+                self.assertTrue(independent["ok"], independent)
                 lease = call("acquire", {"page_id": window["page_id"]})
                 self.assertTrue(lease["ok"], lease)
                 sibling_pages = call("list_pages", actor="owned-b")["pages"]

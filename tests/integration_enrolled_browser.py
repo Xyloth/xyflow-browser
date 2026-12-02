@@ -115,13 +115,13 @@ async def run(reconnect=False):
                         value=await session.call_tool('browser_'+name,args or {})
                         if value.isError:raise AssertionError('MCP tool error: '+name)
                         return value.structuredContent or json.loads(''.join(c.text for c in value.content if c.type=='text'))
-                    check('registered_adapter_exposes_25_tools',len((await session.list_tools()).tools)==25)
+                    check('registered_adapter_exposes_29_tools',len((await session.list_tools()).tools)==29)
                     async def connected_pages(label):
                         started=time.monotonic()
                         pages=await call('list_pages')
                         if pages.get('ok'):
                             return pages
-                        check(label+'_reports_pending_consent',pages.get('error',{}).get('code')=='AUTHENTICATION_REQUIRED')
+                        check(label+'_reports_pending_consent',pages.get('error',{}).get('code')=='CONSENT_REQUIRED')
                         check(label+'_returns_without_blocking',time.monotonic()-started<10)
                         print('LIVE_CONSENT_PENDING '+label,flush=True)
                         observed_attempts=[]

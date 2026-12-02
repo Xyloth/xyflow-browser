@@ -1,6 +1,6 @@
 # XyFlow Browser — capabilities and operating notes
 
-Public distribution: **0.5.0**, 28 MCP tools. Created by James Dye. The public setup uses its own pipe/client registration so it does not silently replace an existing private controller; see [installation](docs/INSTALL.md).
+Public distribution: **0.5.2**, 29 MCP tools. Created by James Dye. The public setup uses its own pipe/client registration so it does not silently replace an existing private controller; see [installation](docs/INSTALL.md).
 
 Start with the [tool catalog](TOOL-CATALOG.md), [validation record](VALIDATION.md), [changelog](CHANGELOG.md), and [development story](docs/DEVELOPMENT-STORY.md).
 
@@ -27,6 +27,7 @@ Source edits can make a loaded broker differ from disk. Do not pretend edited so
 | Inspect uncertain input | Original actor/request receipt, fresh result, and supported reconciliation |
 | Diagnose recovery | `browser_recovery_status` and advisory `browser_recovery_plan` |
 | Inspect independent workers | `browser_pool_status`; status only, no connection attempt |
+| Cancel exactly one pending requester | `browser_cancel_connection`; explicit worker/epoch/helper/attempt identity, durable cancellation ticket, no Chrome close or replacement |
 | Obtain or reuse a managed workspace | `browser_workspace`; durable request, actor affinity and bounded capacity |
 | Restore observation after connection loss | Explicit `browser_repair_connection`; preserve uncertain receipts and require helper-exit proof |
 | Track failures and improvements | `browser_report_feedback`, `browser_feedback_list`, `browser_feedback_update` |
@@ -35,6 +36,10 @@ Source edits can make a loaded broker differ from disk. Do not pretend edited so
 See the catalog for all arguments, keyboard limits, request-ID patterns, and upload scope. An observed partial frame root is evidence of partial content, not proof the entire page was read.
 
 ## Recover without replaying uncertainty
+
+Version 0.5.2 makes ordinary clients prefer an existing approved connection, keeps status from allocating workers, and permits separate-target use despite another tab's lease. A busy approved connection returns `WORKER_BUSY` rather than automatically starting another consent attempt. Explicit cancellation has its own reserved/canceled lifecycle and survives coordinator restart; it never grants consent. Fixed diagnostic tokens identify where an access refusal originated. See [connection reuse and cancellation](docs/CONNECTION-REUSE.md).
+
+Version 0.5.1 refreshes blocked workers through bounded, non-starting diagnostics. A cached `POOL_APPROVAL_PENDING` is not sufficient evidence that Chrome currently has a prompt. A completed transport failure can retire that attempt's obsolete approval marker only with fresh matching-attempt settlement evidence and no outstanding work or protected stop. This permits a normal reconnection; it does not grant Chrome approval. Pending, unknown, authentication and explicit-denial outcomes remain distinct. See [approval lifecycle](docs/APPROVAL-LIFECYCLE.md).
 
 Version 0.5.0 separates connection availability from the outcome of a prior action. Historical unknown actions remain recorded and fence their affected targets, while an explicit connection repair can restore observation. The old `browser_reconnect` contract remains strict; use the new repair path when the current recovery plan identifies it. A zero pending-call count is not proof that a timed-out input settled.
 

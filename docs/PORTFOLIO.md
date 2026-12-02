@@ -13,13 +13,13 @@ The requirement was straightforward: recover from ordinary browser-control failu
 
 ## The contribution
 
-James defined the workflow requirements, brought failures from actual use, set acceptance expectations, and directed successive releases. XyFlow grew into a shared MCP controller with 25 tools, per-client identities, tab leases, fresh-document checks, durable action receipts, bounded recovery, and a shared improvement backlog.
+James defined the workflow requirements, brought failures from actual use, set acceptance expectations, and directed successive releases. XyFlow grew into a shared MCP controller with 29 tools, per-client identities, coordinated connection workers, tab leases, fresh-document checks, durable action receipts, bounded recovery, and a shared improvement backlog.
 
-The system uses Chrome DevTools MCP as its browser backend and adds a shared connection, fresh page targeting, failure classification, and bounded recovery. It can refresh a changed page without replaying the click, distinguish delayed reads from disconnects, and guide clients through supported recovery. Durable action receipts and coordinated tab access make that persistence more dependable when outcomes are uncertain or multiple agents share Chrome.
+The system uses Chrome DevTools MCP as its browser backend and adds worker coordination, fresh page targeting, failure classification, and bounded recovery. It can refresh a changed page without replaying the click, distinguish delayed reads from disconnects, and guide clients through supported recovery. Durable action receipts and coordinated tab access make that persistence more dependable when outcomes are uncertain or multiple agents share Chrome.
 
 ## Result in everyday use
 
-On November 29, 2026, James estimated that his earlier browser workflows worked roughly 60–70% of the time and reported 100% success in his recent XyFlow use. That is a user-reported estimate, not an instrumented comparison: there is no recorded denominator, fixed observation window, or evidence attributing the change to a single component. It captures the outcome that motivated the project: fewer interruptions and fewer tasks handed back unfinished.
+On November 29, 2026, James estimated that his earlier browser workflows worked roughly 60–70% of the time and reported 100% success in his recent XyFlow use. That is a historical user report, not an instrumented comparison: there is no recorded denominator, fixed observation window, or evidence attributing the change to a single component. Later failures on December 2 produced further recovery fixes. The report captures the outcome that motivated the project: fewer interruptions and fewer tasks handed back unfinished.
 
 Controlled tests establish specific recovery behaviors separately. XyFlow does not remove Windows authentication or guarantee that Chrome will never request consent.
 
@@ -29,13 +29,19 @@ A click navigated successfully, but the subsequent read used an expired snapshot
 
 That example connects a user complaint to state modeling, debugging, test design, and a specific API contract. The [development journal](DEVELOPMENT-STORY.md) follows the other iterations.
 
+## A later reliability review
+
+Concurrent use exposed a dependency cycle: reconnecting required old actions to be reconciled, while reconciliation required the failed connection. Version 0.5.0 separated connection repair from action outcome and retained each original receipt. Version 0.5.1 then corrected an obsolete approval marker that could persist after a connection attempt ended. The regression suite covers both failure paths.
+
+A separate host desktop-runtime URL-verification rejection still prevented observation of a Chrome approval dialog during acceptance testing. That rejection is outside these controller fixes. The review distinguished controller state defects, actual browser consent, and host-runtime access instead of treating every interruption as one popup problem. See the [incident record](CONCURRENT-RECOVERY.md) and [approval lifecycle](APPROVAL-LIFECYCLE.md).
+
 ## Evidence
 
-The private 0.4.0 release recorded 615 passing Python tests and 43 native fixture tests. Controlled endurance testing included multiple clients, owned-helper crashes, and 48 fixture submissions observed exactly once. Public-release validation is separately recorded in [VALIDATION.md](../VALIDATION.md). Test counts alone do not establish production reliability; the tests' conditions and limits matter.
+The frozen 0.5.2 source run passed 884 Python tests with zero skips, including disposable Chrome, shared-connection and exact-cancellation cases, plus 43 native-wrapper fixtures. The native fixtures use controlled objects rather than desktop input. Earlier controlled endurance testing included multiple clients, owned-helper crashes, and 48 fixture submissions observed exactly once. [VALIDATION.md](../VALIDATION.md) separates source runs, historical results, CI and live-installation acceptance. Test counts alone do not establish production reliability; the tests' conditions and limits matter.
 
 ## Concise application description
 
-> Created XyFlow Browser to address a recurring failure in my AI-assisted work: agents would hit browser popups, URL-verification errors, or timeouts and return with the task unfinished. I defined the requirements and directed AI-assisted implementation of a local Chrome controller with shared connections, fresh page observations, and structured recovery. Iterations driven by everyday failures made my browser workflows substantially more reliable and reduced the need to supervise retries or repair connections manually. Published the source, development history, and reproducible validation, including 645 Python tests and 43 native-wrapper tests on two fresh Windows environments.
+> Created XyFlow Browser to reduce interruptions in my AI-assisted browser work. I defined the requirements and directed AI-assisted implementation of a 29-tool local Chrome controller with coordinated workers, fresh page observations, durable action receipts, and structured recovery. Reports from everyday use drove fixes for missing interactions, stale editor state, and cross-session recovery failures. Published the source, development history, and reproducible validation, including isolated Chrome tests that exercise helper failure and recovery without repeating uncertain input.
 
 ## What this does and does not establish
 

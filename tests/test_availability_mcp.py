@@ -21,6 +21,28 @@ class AvailabilityAdapterTests(unittest.IsolatedAsyncioTestCase):
         tool = next(t for t in await self.server.list_tools() if t.name == 'browser_pool_status')
         self.assertTrue(tool.annotations.readOnlyHint)
 
+    async def test_cancel_requires_exact_pending_connection_identity(self):
+        params = {'worker_id': 'lane-0123456789abcdef', 'expected_epoch': 'epoch-1',
+                  'expected_helper_instance': '11111111-1111-4111-8111-111111111111',
+                  'expected_attempt_id': '22222222-2222-4222-8222-222222222222', 'request_id': 'cancel-1'}
+        await self.server.call_tool('browser_cancel_connection', params)
+        self.assertEqual(self.client.calls, [('cancel_connection', params)])
+        tool = next(t for t in await self.server.list_tools() if t.name == 'browser_cancel_connection')
+        self.assertEqual(set(tool.inputSchema['required']), set(params))
+        self.assertFalse(tool.annotations.readOnlyHint)
+        self.assertTrue(tool.annotations.destructiveHint)
+        self.assertEqual(tool.inputSchema['properties']['expected_attempt_id']['maxLength'], 36)
+
+    async def test_cancel_invalid_identity_rejected_before_dispatch(self):
+        params = {'worker_id': 'primary', 'expected_epoch': 'epoch', 'request_id': 'cancel-test',
+                  'expected_helper_instance': '11111111-1111-4111-8111-111111111111',
+                  'expected_attempt_id': '22222222-2222-4222-8222-222222222222'}
+        for change in ({'request_id': 'contains spaces'}, {'expected_attempt_id': 'guessed'},
+                       {'expected_helper_instance': 'not-a-helper'}, {'worker_id': ''}):
+            with self.assertRaises(Exception):
+                await self.server.call_tool('browser_cancel_connection', {**params, **change})
+        self.assertFalse(self.client.calls)
+
     async def test_repair_keeps_original_epoch_and_request(self):
         await self.server.call_tool('browser_repair_connection', {'expected_epoch': 'current-epoch', 'request_id': 'repair-1'})
         self.assertEqual(self.client.calls, [('repair_connection', {'expected_epoch': 'current-epoch', 'request_id': 'repair-1'})])
@@ -48,7 +70,7 @@ class AvailabilityAdapterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_catalog_contains_explicit_new_controls(self):
         tools = {tool.name: tool for tool in await self.server.list_tools()}
-        self.assertEqual(len(tools), 28)
+        self.assertEqual(len(tools), 29)
         self.assertFalse(tools['browser_repair_connection'].annotations.readOnlyHint)
         self.assertFalse(tools['browser_workspace'].annotations.readOnlyHint)
         self.assertTrue(tools['browser_workspace'].annotations.destructiveHint)

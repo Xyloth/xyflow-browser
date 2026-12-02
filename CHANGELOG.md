@@ -2,6 +2,23 @@
 
 Dates describe documented releases. Versions 0.1.0–0.4.0 were imported from preserved archives as retrospective sanitized snapshots; they are not original Git development commits. See [provenance](docs/history/README.md).
 
+## 0.5.2 — Approved-connection reuse and precise cancellation, December 2, 2026
+
+- Prefer an existing approved connection for ordinary clients; make status nonallocating and return busy instead of starting a redundant approval attempt.
+- Preserve stable-target leases and uncertain receipts while independent tabs share a healthy helper; retain original ownership across eligible transport recovery.
+- Add explicit worker/epoch/helper/attempt-bound pending-request cancellation with durable tickets, exact helper exit, reader drain, late protected evidence, and restart persistence. No Chrome close or replacement occurs.
+- Validate connection evidence atomically before replacing accepted state, and retain bounded origin/reason diagnostics for observation denials.
+- Remove a historical workstation-specific saved-login pause from portable adapter guidance. Explain the distinction between user authorization and browser-owned password menus absent from the page catalog.
+- Publish source validation separately from live installation and account access. See [the design and evidence scope](docs/CONNECTION-REUSE.md).
+
+## 0.5.1 — Approval-attempt lifecycle, December 2, 2026
+
+- Refresh blocked workers with bounded non-starting diagnostics across sessions.
+- Retire an obsolete pending marker after fresh matching proof of settled transport failure; retain actual pending approvals, unknown outcomes and protected stops.
+- Expose blocking worker and evidence-freshness diagnostics.
+- Migrate a verified-ended legacy attempt through a short-lived, audited offline receipt tied to unchanged journals.
+- Add the live-failure regression sequence and keep installed page access separate from source validation.
+
 ## 0.5.0 — Concurrent-session recovery, December 2, 2026
 
 - Separate connection repair from action reconciliation so a failed connection and another session's unresolved action cannot form a circular recovery dependency.

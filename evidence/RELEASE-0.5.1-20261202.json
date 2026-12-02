@@ -1,0 +1,31 @@
+{
+  "product": "XyFlow Browser",
+  "version": "0.5.1",
+  "status": "source_release_verified",
+  "production_source_sha256": "95df2ae73e64e17275b2092a9ee44364a2c74261e6531a43f7f5c9ae995b2346",
+  "validated_at_utc": "2026-12-02T15:58:56.830429+00:00",
+  "tools": 28,
+  "validation_scope": "public_source_release",
+  "python_tests": {
+    "run": 798,
+    "passed": 798,
+    "skipped": 0
+  },
+  "native_fixture_tests": {
+    "run": 43,
+    "passed": 43,
+    "skipped": 0
+  },
+  "user_profile_used": false,
+  "model_api_calls": 0,
+  "source_unchanged_during_validation": true,
+  "evidence": [
+    "evidence/public-0.5.1-python-validation.json",
+    "evidence/public-0.5.1-native-validation.json"
+  ],
+  "limitations": [
+    "Source verification does not establish live browser access.",
+    "A new Chrome connection can still require normal approval.",
+    "Unknown or protected connection outcomes do not permit automatic retry."
+  ]
+}

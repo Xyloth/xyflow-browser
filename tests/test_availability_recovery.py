@@ -355,6 +355,123 @@ class AvailabilityRecoveryTests(unittest.TestCase):
             release.set()
             thread.join(3)
 
+    def test_connection_diagnostics_preserves_failed_gate_provenance_without_actor_data(self):
+        self.unknown(1, "foreign-owner", "foreign-request")
+        before = self.action_rows()
+        self.backend.fail()
+        self.backend.status.update(transport="connected", private="PRIVATE_URL")
+        self.backend.status["connection_gate"].update(fresh=True, attempt_count=1,
+            deferred_for_pending_handler=False, failure={"subtype": "endpoint_unavailable",
+                "phase": "connection_attempt", "timestamp": "2026-12-02T12:00:00.000Z",
+                "event_id": "11111111-1111-1111-1111-111111111111", "private": "PRIVATE_URL"})
+        self.backend.status["read_recovery"].update(active_caller_count=0, unsettled_dispatch_count=0,
+            pending_approval_possible=False, owned_helper_exit_observed=False)
+        status = self.core.connection_diagnostics()
+        self.assertTrue(status["read_only"])
+        self.assertTrue(status["connection_observed"])
+        self.assertEqual(status["epoch"], self.core.epoch)
+        gate = status["connection"]["connection_gate"]
+        self.assertTrue(gate["fresh"])
+        self.assertEqual(gate["failure"]["phase"], "connection_attempt")
+        self.assertEqual(gate["failure"]["event_id"], "11111111-1111-1111-1111-111111111111")
+        self.assertFalse(status["connection"]["read_recovery"]["pending_approval_possible"])
+        for private in ("PRIVATE_URL", "foreign-owner", "foreign-request"):
+            self.assertNotIn(private, json.dumps(status))
+        self.assertEqual(self.action_rows(), before)
+        self.assertEqual(len(self.backend.calls), 1)
+        self.assertEqual(self.backend.repair_calls, [])
+
+    def test_connection_diagnostics_does_not_wait_for_busy_controller_or_call_backend(self):
+        acquired, release = threading.Event(), threading.Event()
+        def hold():
+            with self.core._lock:
+                acquired.set()
+                release.wait(5)
+        def unexpected_status():
+            self.fail("A busy controller must not query its backend")
+        self.backend.connection_status = unexpected_status
+        thread = threading.Thread(target=hold)
+        thread.start()
+        self.assertTrue(acquired.wait(2))
+        try:
+            self.assertEqual(self.core.connection_diagnostics(),
+                             {"busy": True, "read_only": True, "connection_observed": False})
+        finally:
+            release.set()
+            thread.join(3)
+
+    def test_connection_diagnostics_cannot_invent_freshness_from_malformed_or_failed_status(self):
+        self.backend.status["connection_gate"].update(fresh="true", attempt_count=True,
+            failure={"subtype": "endpoint_unavailable", "phase": "PRIVATE_VALUE",
+                     "event_id": "PRIVATE_ID", "timestamp": "PRIVATE_TIME"})
+        self.backend.status["read_recovery"].update(active_caller_count=False, pending_approval_possible=0)
+        status = self.core.connection_diagnostics()["connection"]
+        self.assertNotIn("fresh", status["connection_gate"])
+        self.assertNotIn("attempt_count", status["connection_gate"])
+        self.assertEqual(status["connection_gate"]["failure"], {"subtype": "endpoint_unavailable"})
+        self.assertNotIn("active_caller_count", status["read_recovery"])
+        self.assertNotIn("pending_approval_possible", status["read_recovery"])
+        def unavailable():
+            raise BrowserError("connection_lost", "PRIVATE_DETAIL")
+        self.backend.connection_status = unavailable
+        status = self.core.connection_diagnostics()
+        self.assertFalse(status["connection_observed"])
+        self.assertEqual(status["connection"], {"browser_connection": "unknown"})
+        self.assertNotIn("PRIVATE", json.dumps(status))
+
+    def test_connection_diagnostics_retains_complete_attempt_proof_without_synthesizing_legacy_proof(self):
+        self.backend.fail()
+        attempt = {"helper_instance": "11111111-1111-1111-1111-111111111111",
+                   "attempt_id": "22222222-2222-2222-2222-222222222222", "settled": True,
+                   "outcome": "transport_failed", "terminal_source": "node_transport_error",
+                   "transport_code": "ECONNREFUSED"}
+        gate = self.backend.status["connection_gate"]
+        gate.update(fresh=True, attempt={**attempt, "private": "PRIVATE_DETAIL"})
+        actual = self.core.connection_diagnostics()["connection"]["connection_gate"]["attempt"]
+        self.assertEqual(actual, attempt)
+        for key, invalid in (("helper_instance", "PRIVATE_URL"), ("attempt_id", "PRIVATE_PATH"),
+                             ("settled", "true"), ("outcome", "success"),
+                             ("terminal_source", "timeout_guess"), ("transport_code", "EACCES")):
+            with self.subTest(field=key):
+                gate["attempt"] = {**attempt, key: invalid}
+                status = self.core.connection_diagnostics()["connection"]["connection_gate"]
+                self.assertNotIn("attempt", status)
+        gate.pop("attempt")
+        gate["failure"] = {"subtype": "endpoint_unavailable", "phase": "connection_attempt"}
+        self.assertNotIn("attempt", self.core.connection_diagnostics()["connection"]["connection_gate"])
+
+    def test_failed_connection_attempt_outgrows_old_consent_incident_without_replaying_action(self):
+        self.unknown(1, "foreign-owner", "retained-uncertain-action")
+        before = self.action_rows()
+        self.backend.status.update(browser_connection="awaiting_authorization")
+        self.backend.status["connection_gate"].update(state="pending", fresh=True)
+        self.backend.read_failures = [BrowserError("consent_required", "fixture pending approval")]
+        pending = self.call("list_pages")
+        self.assertEqual(pending["error"]["code"], "CONSENT_REQUIRED")
+        self.assertEqual(self.call("recovery_plan")["plan"]["state"], "consent_pending")
+        self.backend.fail()
+        self.backend.status["connection_gate"].update(fresh=True, failure={
+            "subtype": "endpoint_unavailable", "phase": "connection_attempt"})
+        plan = self.call("recovery_plan")["plan"]
+        self.assertEqual(plan["next_action"]["tool"], "browser_repair_connection")
+        self.assertTrue(self.repair()["ok"])
+        self.assertEqual(before, self.action_rows())
+        self.assertEqual(len(self.backend.calls), 1)
+
+    def test_failed_attempt_diagnostics_preserve_late_protected_stop(self):
+        self.backend.fail()
+        self.backend.status["connection_gate"].update(fresh=True, failure={
+            "subtype": "endpoint_unavailable", "phase": "connection_attempt"})
+        health = self.backend.status["read_recovery"]
+        for code in ("POLICY_DENIED", "AUTHENTICATION_REQUIRED", "CONSENT_REQUIRED", "DIALOG_OPEN"):
+            with self.subTest(code=code):
+                health.update(late_terminal_notice_pending=True, last_late_code=code)
+                status = self.core.connection_diagnostics()["connection"]
+                self.assertEqual(status["read_recovery"]["last_late_code"], code)
+                self.assertFalse(self.call("recovery_plan")["plan"]["explicit_observation_repair_available"])
+                self.assertEqual(self.repair()["error"]["code"], code)
+        self.assertEqual(self.backend.repair_calls, [])
+
     def test_liveness_is_informational_and_cannot_clear_unknowns(self):
         self.unknown(1, "departed-owner", "retained-action")
         self.core._owner_liveness = lambda actor: {"state": "exited", "secret": "DO_NOT_LOG"}

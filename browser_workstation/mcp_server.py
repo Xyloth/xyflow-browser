@@ -25,6 +25,9 @@ RequestId = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-
     description="Unique action ID: 1–128 ASCII letters, digits, underscore, dot, colon or hyphen. Preserve it for receipt lookup; never derive it from unsanitized page labels.")]
 LeaseTTL = Annotated[int, Field(ge=1, le=120, strict=True,
     description="Lease duration in seconds, inclusive range 1–120. Renew the same lease before expiry.")]
+ConnectionIdentity = Annotated[str, Field(min_length=36, max_length=36,
+    pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    description="Exact helper or connection-attempt UUID from fresh pool status; never infer it from a window title.")]
 StableTargetId = Annotated[str, Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")]
 ObservedUID = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]{1,128}$",
     description="Optional disambiguator copied from the elements returned with this actor's exact observation_token. Requires matching exact role/name and an unchanged live node in the same document; not a selector or a reusable cached ID.")]
@@ -70,8 +73,10 @@ def create_server(client=None) -> FastMCP:
                       "Local browser tools for authorized workflows. Use status, list_pages and observe before acting. "
                       "Mutations need a live page lease, epoch, observation token and unique request_id. "
                       "Never blindly repeat an unknown mutation; observe and reconcile it. "
-                      "Use existing signed-in sessions. Do not invoke saved-password autofill, reveal/copy stored passwords, "
-                      "or trigger password-manager/Windows authentication prompts; James has paused those workflows. "
+                      "Use existing signed-in sessions. Honor the user's current website/account authorization for sign-in. "
+                      "Authorized saved-login use requires an observed supported control and verified destination/account. "
+                      "These page tools do not expose Chrome's saved-password menu or Windows authentication controls. "
+                      "Do not reveal/export saved secrets or misreport an unavailable control as missing user permission. "
                       "These tools do not override browser, OS or agent access denials. "
                       "For every hiccup, limitation, recovered workaround or improvement idea, use the local feedback tools; "
                       "broker failures are logged automatically. Report observed facts separately from hypotheses. "
@@ -89,8 +94,17 @@ def create_server(client=None) -> FastMCP:
         """Read running/latest release, capability notes, connection and recovery status without connecting Chrome."""
         return {**connection.call("status", {}),
                 "adapter": {"version": __version__, "catalog_revision": "0.5",
-                            "tool_count": 28, "notes_path": NOTES_PATH,
+                            "tool_count": 29, "notes_path": NOTES_PATH,
                             "existing_chat_catalog_refreshed": "not_proven_by_status"}}
+
+    @server.tool(annotations=web_write)
+    def browser_cancel_connection(worker_id: RequestId, expected_epoch: ShortId,
+                                  expected_helper_instance: ConnectionIdentity,
+                                  expected_attempt_id: ConnectionIdentity, request_id: RequestId) -> dict:
+        """Explicit user-directed cancellation of exactly one pending connection request. Requires fresh worker/epoch/helper/attempt identity and no active or uncertain work. Stops only that owned helper, never Chrome; verifies exit/drain, preserves other workers and receipts, and starts no replacement. Does not prove the visible prompt disappeared or grant consent. Reuse the original request ID to inspect its cancellation ticket."""
+        return connection.call("cancel_connection", {"worker_id": worker_id, "expected_epoch": expected_epoch,
+            "expected_helper_instance": expected_helper_instance, "expected_attempt_id": expected_attempt_id,
+            "request_id": request_id})
 
     @server.tool(annotations=read)
     def browser_recovery_status(page_id: PageId | None = None,

@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "kind": "python_unittest_validation",
+  "completed_at_utc": "2026-12-02T18:14:00.858132+00:00",
+  "python": "3.12.7",
+  "platform": "Windows",
+  "owned_chrome_enabled": true,
+  "enrolled_profile_used": false,
+  "model_api_calls": 0,
+  "tests_run": 884,
+  "passed": 884,
+  "failures": 0,
+  "errors": 0,
+  "skipped": 0,
+  "expected_failures": 0,
+  "unexpected_successes": 0,
+  "source_sha256_at_start": "aa7f124ea2d664035ea92e9708d05fba751ce6640d585caf2cc32dfcaee5357f",
+  "source_sha256_at_end": "aa7f124ea2d664035ea92e9708d05fba751ce6640d585caf2cc32dfcaee5357f",
+  "source_unchanged": true,
+  "successful": true,
+  "duration_seconds": 109.953
+}

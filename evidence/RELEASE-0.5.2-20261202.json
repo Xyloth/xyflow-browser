@@ -1,0 +1,33 @@
+{
+  "product": "XyFlow Browser",
+  "version": "0.5.2",
+  "status": "source_release_verified",
+  "production_source_sha256": "aa7f124ea2d664035ea92e9708d05fba751ce6640d585caf2cc32dfcaee5357f",
+  "validated_at_utc": "2026-12-02T18:14:00.858132+00:00",
+  "tools": 29,
+  "validation_scope": "public_source_release",
+  "python_tests": {
+    "run": 884,
+    "passed": 884,
+    "skipped": 0
+  },
+  "native_fixture_tests": {
+    "run": 43,
+    "passed": 43,
+    "skipped": 0
+  },
+  "user_profile_used": false,
+  "model_api_calls": 0,
+  "source_unchanged_during_validation": true,
+  "evidence": [
+    "evidence/public-0.5.2-python-validation.json",
+    "evidence/public-0.5.2-native-validation.json"
+  ],
+  "limitations": [
+    "Source validation is separate from live installation and account access.",
+    "The existing workstation remains on version 0.5.1; the replacement has not been activated.",
+    "Activating through the current broker lifecycle closes helper connections while leaving Chrome open; another approval may be required.",
+    "The page catalog does not expose browser-owned saved-password menus or Windows authentication controls.",
+    "Unknown input outcomes and protected access stops remain preserved."
+  ]
+}

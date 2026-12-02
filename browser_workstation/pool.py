@@ -16,9 +16,12 @@ import secrets
 import sqlite3
 import threading
 import time
+import uuid
 
 from .backend import GoogleBackend
 from .core import Controller, CoreError
+from .legacy_gate_migration import apply_pending_migrations
+from .pool_cancel import cancel_pending, restore_canceled
 
 
 _INPUT = {"click", "fill", "navigate", "upload", "press_key", "drag"}
@@ -26,7 +29,7 @@ _REQUEST = _INPUT | {"open_page", "repair_connection"}
 _LOCAL = {"status", "receipt", "recovery_status", "recovery_plan", "pause", "resume", "release"}
 _PAUSED_ALLOWED = _LOCAL | {"list_pages", "observe", "screenshot", "reconcile", "reconcile_closed"}
 _STOP = {"ACCESS_DENIED", "POLICY_DENIED", "AUTH_REQUIRED", "AUTHENTICATION_REQUIRED", "CONSENT_REQUIRED",
-         "PERMISSION_DENIED", "SECURITY_STOP", "NOT_ENROLLED", "DENIED"}
+         "PERMISSION_DENIED", "SECURITY_STOP", "NOT_ENROLLED", "DENIED", "DIALOG_OPEN"}
 _UNSETTLED = {"prepared", "in_flight", "unknown"}
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
@@ -49,6 +52,12 @@ class Lane:
     stop_code: str | None = None
     unhealthy: bool = False
     control_generation: int = 0
+    gate_provenance: dict = field(default_factory=dict)
+    gate_refreshing: bool = False
+    gate_checked_at: float | None = None
+    gate_checked_clock: float | None = None
+    gate_refresh_reason: str = "not_observed_since_startup"
+    gate_is_fresh: bool = False
 
 
 class PoolSupervisor:
@@ -84,6 +93,7 @@ class PoolSupervisor:
         self._journal_fault = False
         self._paused = False
         self._control_generation = 0
+        self._gate_refresh_cursor = 0
         # Claim the legacy controller lock first, before touching shared registry.
         primary = self._construct("primary", self.state_dir)
         self._lanes["primary"] = primary
@@ -98,6 +108,9 @@ class PoolSupervisor:
                 CREATE TABLE IF NOT EXISTS affinity (actor TEXT PRIMARY KEY, worker TEXT NOT NULL, updated REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS history (actor TEXT NOT NULL, worker TEXT NOT NULL, PRIMARY KEY(actor,worker));
                 CREATE TABLE IF NOT EXISTS gates (worker TEXT PRIMARY KEY, code TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS gate_events (
+                  id TEXT PRIMARY KEY, worker TEXT NOT NULL, kind TEXT NOT NULL,
+                  code TEXT NOT NULL, evidence_json TEXT NOT NULL, created REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS requests (
                   request_id TEXT PRIMARY KEY, actor TEXT NOT NULL, worker TEXT NOT NULL,
@@ -113,6 +126,13 @@ class PoolSupervisor:
             columns = {row[1] for row in self._db.execute("PRAGMA table_info(requests)")}
             if "fingerprint" not in columns:
                 self._db.execute("ALTER TABLE requests ADD COLUMN fingerprint TEXT")
+            gate_columns = {row[1] for row in self._db.execute("PRAGMA table_info(gates)")}
+            if "provenance_json" not in gate_columns:
+                self._db.execute("ALTER TABLE gates ADD COLUMN provenance_json TEXT")
+            # This consumes only a short-lived operator-staged legacy receipt.
+            # It runs before journal synchronization can add routing rows, and
+            # never interprets an idle/missing helper as a canceled approval.
+            self._legacy_gate_migration = apply_pending_migrations(self.state_dir, self._db, now=self.wall_clock())
             for row in self._db.execute("SELECT id FROM lanes WHERE id != 'primary'").fetchall():
                 worker = row["id"]
                 if not re.fullmatch(r"lane-[a-f0-9]{16}", worker):
@@ -121,9 +141,15 @@ class PoolSupervisor:
             # All journals are indexed before accepting any new target mutation.
             for lane in self._lanes.values():
                 self._synchronize(lane)
-                stop = self._db.execute("SELECT code FROM gates WHERE worker=?", (lane.id,)).fetchone()
+                stop = self._db.execute("SELECT code,provenance_json FROM gates WHERE worker=?", (lane.id,)).fetchone()
                 if stop:
                     lane.stop_code = stop["code"]
+                    try:
+                        provenance = json.loads(stop["provenance_json"]) if stop["provenance_json"] else None
+                    except (TypeError, ValueError):
+                        provenance = None
+                    lane.gate_provenance = provenance if isinstance(provenance, dict) else {"source": "legacy_unattributed"}
+                restore_canceled(self, lane)
             paused = self._db.execute("SELECT value FROM settings WHERE key='paused'").fetchone()
             self._paused = paused["value"] == "true" if paused else any(lane.snapshot.get("paused") for lane in self._lanes.values())
             self._db.execute("INSERT OR REPLACE INTO settings VALUES ('paused',?)", ("true" if self._paused else "false",))
@@ -191,22 +217,274 @@ class PoolSupervisor:
         self._leases = {target: lease for target, lease in self._leases.items() if lease["expires"] > now}
 
     def _gate(self):
+        blockers = self._blocking_workers()
+        return blockers[0]["worker_id"] if blockers else None
+
+    def _gate_failure(self, message):
+        result = failure("POOL_APPROVAL_PENDING", message)
+        result["blocking_workers"] = self._blocking_workers()
+        result["next_step"] = "browser_pool_status_refreshes_existing_gate_evidence_without_starting_connections"
+        return result
+
+    @staticmethod
+    def _stop_priority(code):
+        if code in {"ACCESS_DENIED", "POLICY_DENIED", "PERMISSION_DENIED", "SECURITY_STOP", "NOT_ENROLLED", "DENIED"}:
+            return 100
+        if code in {"AUTH_REQUIRED", "AUTHENTICATION_REQUIRED"}:
+            return 90
+        if code == "DIALOG_OPEN":
+            return 80
+        return 10 if code == "CONSENT_REQUIRED" else 0
+
+    def _blocking_workers(self):
+        blockers = []
         for lane in self._lanes.values():
+            gate = lane.connection.get("connection_gate", {})
             state = lane.connection.get("browser_connection")
-            gate = lane.connection.get("connection_gate", {}).get("state")
-            if lane.stop_code or state in {"awaiting_authorization", "access_denied", "auth_required"} or gate in {
-                    "pending", "denied", "awaiting_authorization", "auth_required"}:
-                return lane.id
-        return self._starting
+            code = lane.stop_code
+            if not code and (state in {"access_denied", "auth_required"} or gate.get("state") in {"denied", "auth_required"}):
+                code = "AUTH_REQUIRED" if "auth_required" in {state, gate.get("state")} else "ACCESS_DENIED"
+            if not code and (state == "awaiting_authorization" or gate.get("state") in {"pending", "awaiting_authorization"}):
+                code = "CONSENT_REQUIRED"
+            if code or self._starting == lane.id:
+                reason = "protected_stop" if code and code != "CONSENT_REQUIRED" else "existing_consent_attempt" if code else "connection_start_in_progress"
+                blockers.append({"worker_id": lane.id, "code": code or "CONNECTION_STARTING", "reason": reason,
+                    "refreshing": lane.gate_refreshing, "busy": lane.busy,
+                    "gate_fresh": lane.gate_is_fresh,
+                    "checked_at": lane.gate_checked_at,
+                    "age_seconds": max(0, self.clock() - lane.gate_checked_clock) if lane.gate_checked_clock is not None else None,
+                    "refresh_reason": lane.gate_refresh_reason, "provenance": lane.gate_provenance.get("source", "unattributed"),
+                    "next_step": "resolve_observed_access_stop" if code and code != "CONSENT_REQUIRED" else
+                                 "inspect_existing_approval_or_refresh_evidence", "priority": self._stop_priority(code)})
+        blockers.sort(key=lambda item: (-item["priority"], item["worker_id"]))
+        for item in blockers:
+            item.pop("priority")
+        return blockers
+
+    @staticmethod
+    def _attempt_identity(gate):
+        attempt = gate.get("attempt")
+        if not isinstance(attempt, dict) or type(gate.get("attempt_count")) is not int or gate["attempt_count"] != 1:
+            return None
+        try:
+            helper = uuid.UUID(attempt["helper_instance"]).hex
+            attempt_id = uuid.UUID(attempt["attempt_id"]).hex
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return None
+        return {"helper_instance": helper, "attempt_id": attempt_id}
+
+    @staticmethod
+    def _settled_health(connection):
+        health = connection.get("read_recovery", {})
+        return (isinstance(health, dict) and health.get("state") == "ready"
+                and all(type(health.get(key)) is int and health[key] == 0 for key in
+                        ("pending_read_count", "outstanding_request_count", "active_caller_count", "unsettled_dispatch_count"))
+                and health.get("pending_approval_possible") is False
+                and health.get("late_terminal_notice_pending") is False
+                and str(health.get("last_late_code", "")).upper() not in _STOP)
+
+    def _refresh_blocking_gates(self):
+        """Observe at most two blocked lanes, without starting any connection.
+
+        Each controller diagnostic has a bounded existing-helper status request.
+        Two calls cap the per-check work at four seconds; round-robin selection
+        prevents one stale worker hiding another. A busy lane is never waited on.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            candidates = [self._lanes[item["worker_id"]] for item in self._blocking_workers()]
+            if not candidates:
+                return
+            offset = self._gate_refresh_cursor % len(candidates)
+            candidates = candidates[offset:] + candidates[:offset]
+            self._gate_refresh_cursor += min(2, len(candidates))
+            selected = []
+            for lane in candidates:
+                if lane.busy or lane.gate_refreshing:
+                    lane.gate_refresh_reason = "worker_busy" if lane.busy else "refresh_in_progress"
+                    lane.gate_is_fresh = False
+                    continue
+                lane.gate_refreshing = True
+                selected.append(lane)
+                if len(selected) == 2:
+                    break
+        for lane in selected:
+            try:
+                diagnose = getattr(lane.controller, "connection_diagnostics", None)
+                evidence = diagnose() if diagnose else {"connection_observed": False}
+                with self._lock:
+                    if evidence.get("connection_observed") is True and isinstance(evidence.get("connection"), dict):
+                        self._apply_connection_evidence(lane, evidence["connection"], {}, source="nonstarting_diagnostic")
+                    else:
+                        lane.gate_refresh_reason = "controller_busy" if evidence.get("busy") else "evidence_unavailable"
+                        lane.gate_is_fresh = False
+            except sqlite3.Error:
+                with self._lock:
+                    self._journal_fault = True
+                    lane.gate_refresh_reason = "journal_unavailable"
+                    lane.gate_is_fresh = False
+            except Exception:
+                with self._lock:
+                    lane.gate_refresh_reason = "evidence_unavailable"
+                    lane.gate_is_fresh = False
+            finally:
+                with self._lock:
+                    lane.gate_refreshing = False
 
     @staticmethod
     def _connected(lane):
         return lane.connection.get("browser_connection") in {"connected", "owned_test"}
 
-    def _lane_for(self, actor, *, allocate=False, replace=False):
+    @staticmethod
+    def _pending_backend_work(lane):
+        health = lane.connection.get("read_recovery", {})
+        return isinstance(health, dict) and any(type(health.get(key)) is int and health[key] > 0 for key in
+            ("pending_read_count", "outstanding_request_count", "active_caller_count", "unsettled_dispatch_count"))
+
+    def _connected_reuse_state(self, lane):
+        """Choose a connection, not ownership of any target or prior action.
+
+        Leases and old uncertain receipts retain their per-target fences. They
+        do not prevent an independent actor from reading inventory or operating
+        an unrelated target. A busy approved connection is a wait candidate,
+        never authority to send overlapping calls or start another approval.
+        """
+        if lane.unhealthy or lane.stop_code or not self._connected(lane):
+            return None
+        health = lane.connection.get("read_recovery", {})
+        gate = lane.connection.get("connection_gate", {})
+        if (not isinstance(health, dict) or not isinstance(gate, dict)
+                or gate.get("state") in {"pending", "awaiting_authorization", "denied", "auth_required"}
+                or health.get("pending_approval_possible") is True
+                or health.get("late_terminal_notice_pending") is True
+                or str(health.get("last_late_code", "")).upper() in _STOP):
+            return None
+        if lane.busy or lane.gate_refreshing or self._pending_backend_work(lane):
+            return "busy"
+        if not self._settled_health(lane.connection):
+            return None
+        state = lane.controller.coordination_snapshot()
+        if state.get("busy"):
+            return "busy"
+        if (state.get("closed") or state.get("paused") or state.get("journal_available") is not True
+                or state.get("repair_pending")):
+            return None
+        return "ready"
+
+    def _preferred_connected(self, *, exclude=None, allow_busy=False):
+        candidates = [(self._connected_reuse_state(lane), lane) for lane in self._lanes.values() if lane is not exclude]
+        ready = [lane for state, lane in candidates if state == "ready"]
+        waiting = [lane for state, lane in candidates if state == "busy"] if allow_busy else []
+        return min(ready or waiting, key=lambda item: item.last_used) if ready or waiting else None
+
+    def _can_rebind_to_existing(self, lane, actor):
+        """An unused/settled failed lane can yield affinity, never its work.
+
+        This is consulted only for a new inventory read or explicit workspace
+        selection. Existing requests still route to their original worker.
+        """
+        if lane.busy or lane.gate_refreshing or lane.stop_code:
+            return False
+        state = lane.controller.coordination_snapshot()
+        if (state.get("busy") or state.get("closed") or state.get("paused")
+                or state.get("journal_available") is not True or state.get("leases")
+                or state.get("repair_pending")):
+            return False
+        if self._db.execute("SELECT 1 FROM requests WHERE worker=? "
+            "AND state IN ('prepared','in_flight') AND reconciliation IS NULL LIMIT 1",
+            (lane.id,)).fetchone():
+            return False
+        connection = lane.connection
+        gate = connection.get("connection_gate", {})
+        health = connection.get("read_recovery", {})
+        if not isinstance(gate, dict) or not isinstance(health, dict):
+            return False
+        if (self._pending_backend_work(lane) or health.get("pending_approval_possible") is True
+                or health.get("late_terminal_notice_pending") is True
+                or str(health.get("last_late_code", "")).upper() in _STOP):
+            return False
+        if (connection.get("browser_connection") == "idle" and gate.get("state") == "idle"
+                and gate.get("attempt_count") == 0):
+            # Legacy versions allocated affinity during status. That incidental
+            # choice is movable, but an explicit workspace or recorded request
+            # is deliberate actor history and stays pinned until recovery.
+            has_work = self._db.execute("SELECT 1 FROM requests WHERE worker=? AND actor=? LIMIT 1",
+                                        (lane.id, actor)).fetchone() is not None
+            return not has_work and (health.get("state") == "not_started" or self._settled_health(connection))
+        attempt = gate.get("attempt", {})
+        failure_evidence = gate.get("failure", {})
+        return (connection.get("browser_connection") in {"reconnect_required", "failed"}
+                and gate.get("state") == "failed" and gate.get("fresh") is True
+                and gate.get("deferred_for_pending_handler") is False
+                and isinstance(attempt, dict) and attempt.get("settled") is True
+                and attempt.get("outcome") == "transport_failed"
+                and attempt.get("terminal_source") in {"node_transport_error", "browser_disconnected"}
+                and isinstance(failure_evidence, dict) and failure_evidence.get("subtype") in {
+                    "connection_timeout", "endpoint_unavailable", "transport_disconnected", "connection_failed"}
+                and self._settled_health(connection))
+
+    def _can_explicitly_leave_canceled(self, lane):
+        """Prove a canceled source may yield to an explicit workspace choice.
+
+        This never revives its helper. Inventory cannot use this exception:
+        only an explicit replacement may select an already-approved sibling.
+        """
+        if (lane.busy or lane.gate_refreshing or lane.stop_code or not lane.unhealthy
+                or lane.connection.get("browser_connection") != "canceled"
+                or lane.gate_provenance.get("source") != "explicit_cancellation"):
+            return False
+        request_id = lane.gate_provenance.get("request_id")
+        if not isinstance(request_id, str) or not _IDENTIFIER.fullmatch(request_id):
+            return False
+        gate = lane.connection.get("connection_gate", {})
+        health = lane.connection.get("read_recovery", {})
+        if not isinstance(gate, dict) or not isinstance(health, dict):
+            return False
+        identity, attempt = self._attempt_identity(gate), gate.get("attempt", {})
+        if (identity is None or gate.get("state") != "canceled" or gate.get("fresh") is not True
+                or gate.get("deferred_for_pending_handler") is not False or attempt.get("settled") is not True
+                or attempt.get("outcome") != "canceled" or attempt.get("terminal_source") != "owned_helper_exit"
+                or gate.get("failure") or gate.get("cancellation")
+                or health.get("owned_helper_exit_observed") is not True
+                or health.get("state") != "fatal" or health.get("late_terminal_notice_pending") is not False
+                or health.get("pending_approval_possible") is True or str(health.get("last_late_code", "")).upper() in _STOP
+                or any(type(health.get(key)) is not int or health[key] != 0 for key in
+                    ("pending_read_count", "outstanding_request_count", "active_caller_count", "unsettled_dispatch_count"))):
+            return False
+        state = lane.controller.coordination_snapshot()
+        self._prune()
+        if (state.get("busy") or state.get("closed") or state.get("paused")
+                or state.get("journal_available") is not True or state.get("leases")
+                or state.get("unresolved") or state.get("repair_pending")
+                or any(lease["worker"] == lane.id for lease in self._leases.values())):
+            return False
+        if self._db.execute("SELECT 1 FROM requests WHERE worker=? "
+            "AND state IN ('prepared','in_flight','unknown') AND reconciliation IS NULL LIMIT 1", (lane.id,)).fetchone():
+            return False
+        row = self._db.execute("SELECT result_json FROM requests WHERE request_id=? AND worker=? "
+            "AND kind='cancel' AND state='succeeded'", (request_id, lane.id)).fetchone()
+        try:
+            receipt = json.loads(row["result_json"]) if row else None
+            return (isinstance(receipt, dict) and receipt.get("ok") is True and receipt.get("state") == "canceled"
+                and receipt.get("worker_id") == lane.id and receipt.get("request_id") == request_id
+                and receipt.get("owned_helper_exit_verified") is True and receipt.get("reader_drained") is True
+                and all(receipt.get(key) is False for key in ("consent_granted", "replacement_started", "browser_close_requested"))
+                and all(isinstance(receipt.get(key), str) and uuid.UUID(receipt[key]).hex == identity[key]
+                        for key in ("helper_instance", "attempt_id")))
+        except (ValueError, TypeError, AttributeError):
+            return False
+
+    def _lane_for(self, actor, *, allocate=False, replace=False, prefer_existing=False, independent=False):
         row = self._db.execute("SELECT worker FROM affinity WHERE actor=?", (actor,)).fetchone()
         old = self._lanes[row["worker"]] if row else None
         if old and not replace:
+            if allocate and prefer_existing and not self._gate() and self._can_rebind_to_existing(old, actor):
+                lane = self._preferred_connected(exclude=old, allow_busy=not independent)
+                if lane:
+                    self._db.execute("INSERT OR REPLACE INTO affinity VALUES (?,?,?)", (actor, lane.id, self.wall_clock()))
+                    self._db.execute("INSERT OR IGNORE INTO history VALUES (?,?)", (actor, lane.id))
+                    return lane, None
             return old, None
         if not allocate:
             return old or self._lanes["primary"], None
@@ -215,24 +493,37 @@ class PoolSupervisor:
         if self._gate():
             # A pending approval is a connection-creation gate, not a reason to
             # deny a new observer access to an already-connected healthy lane.
-            ready = [lane for lane in self._lanes.values() if lane is not old and not lane.busy
-                     and not lane.unhealthy and not lane.stop_code and self._connected(lane)
-                     and lane.controller.is_idle()]
-            if ready and not replace:
-                lane = min(ready, key=lambda item: item.last_used)
+            lane = self._preferred_connected(exclude=old, allow_busy=not independent)
+            if lane and not replace:
                 self._db.execute("INSERT OR REPLACE INTO affinity VALUES (?,?,?)", (actor, lane.id, self.wall_clock()))
                 self._db.execute("INSERT OR IGNORE INTO history VALUES (?,?)", (actor, lane.id))
                 return lane, None
-            return None, failure("POOL_APPROVAL_PENDING", "A connection approval or access stop is already pending. Do not create another connection.")
+            return None, self._gate_failure("A connection approval or access stop is already pending. Do not create another connection.")
+        explicit_canceled = False
         if replace and old:
             stalled = old.busy and self.clock() - old.busy_since >= self.stalled_after
             if not (old.unhealthy or stalled):
                 return None, failure("WORKER_HEALTHY", "This worker has no observed connection failure or expired in-flight deadline.")
             if old.stop_code:
-                return None, failure("POOL_APPROVAL_PENDING", "An access stop cannot be bypassed by worker replacement.")
+                return None, self._gate_failure("An access stop cannot be bypassed by worker replacement.")
+            if old.connection.get("browser_connection") == "canceled":
+                explicit_canceled = self._can_explicitly_leave_canceled(old)
+                if not explicit_canceled:
+                    return None, failure("CANCELED_SOURCE_UNPROVEN", "The canceled worker lacks quiet, durable exit proof. No replacement connection was selected or started.")
+        if (old is None and not replace) or (replace and old is not None and
+                (explicit_canceled or self._can_rebind_to_existing(old, actor))):
+            # A new observer should not trigger another Chrome consent attempt
+            # merely because the pool has room for a second helper. Ordinary
+            # callers wait for an approved busy lane; an explicit independent
+            # workspace/recovery request can still allocate a separate helper.
+            lane = self._preferred_connected(exclude=old, allow_busy=not independent and (not replace or explicit_canceled))
+            if lane:
+                self._db.execute("INSERT OR REPLACE INTO affinity VALUES (?,?,?)", (actor, lane.id, self.wall_clock()))
+                self._db.execute("INSERT OR IGNORE INTO history VALUES (?,?)", (actor, lane.id))
+                return lane, None
         assigned = {r["worker"] for r in self._db.execute("SELECT worker FROM affinity")}
         available = [lane for lane in self._lanes.values()
-                     if lane is not old and lane.id not in assigned and not lane.busy and not lane.unhealthy]
+                     if lane is not old and lane.id not in assigned and not lane.busy and not lane.gate_refreshing and not lane.unhealthy]
         lane = min(available, key=lambda item: item.last_used) if available else None
         capacity = self.max_workers if replace else self.max_workers - 1
         if lane is None and len(self._lanes) < capacity:
@@ -243,7 +534,7 @@ class PoolSupervisor:
             self._synchronize(lane)
         if lane is None:
             # Reuse an idle healthy lane, never retire another actor's active work.
-            available = [item for item in self._lanes.values() if item is not old and not item.busy
+            available = [item for item in self._lanes.values() if item is not old and not item.busy and not item.gate_refreshing
                          and not item.unhealthy and item.controller.is_idle()]
             lane = min(available, key=lambda item: item.last_used) if available else None
         if lane is None:
@@ -258,10 +549,19 @@ class PoolSupervisor:
         return {"ok": True, "worker_id": row["worker"] if row else "primary", "max_workers": self.max_workers,
                 "recovery_reserve": 1, "workers": [{"worker_id": lane.id, "busy": lane.busy,
                     "busy_seconds": round(max(0, self.clock() - lane.busy_since), 3) if lane.busy else 0,
-                    "connection": lane.connection.get("browser_connection", "idle"), "unhealthy": lane.unhealthy}
+                    "connection": lane.connection.get("browser_connection", "idle"), "unhealthy": lane.unhealthy,
+                    "gate_refreshing": lane.gate_refreshing, "gate_refresh_reason": lane.gate_refresh_reason,
+                    "gate_checked_at": lane.gate_checked_at, "epoch": lane.snapshot.get("epoch"),
+                    "connection_attempt": Controller._connection_attempt_fields(lane.connection.get("connection_gate", {}).get("attempt"))}
                     for lane in self._lanes.values()], "worker_count": len(self._lanes),
                 "managed_window_count": self._db.execute("SELECT COUNT(*) FROM windows WHERE state!='closed'").fetchone()[0],
                 "max_managed_windows": self.max_windows, "approval_pending": bool(self._gate()),
+                "blocking_workers": self._blocking_workers(),
+                "gate_refresh": {"nonstarting": True, "maximum_workers_per_check": 2,
+                                 "maximum_backend_wait_seconds": 4, "busy_workers_skipped": True},
+                "legacy_gate_migration": {"applied": self._legacy_gate_migration["applied"],
+                    "already_consumed": self._legacy_gate_migration["already_consumed"],
+                    "rejected_count": len(self._legacy_gate_migration["rejected"]), "consent_granted": False},
                 "paused": self._paused,
                 "journal_available": not self._journal_fault,
                 "receipt_routing": "original_authenticated_actor_and_worker", "automatic_action_replay": False,
@@ -290,26 +590,125 @@ class PoolSupervisor:
         return None
 
     def _refresh_connection(self, lane, result):
+        if lane.connection.get("browser_connection") == "canceled":
+            # Persisted explicit cancellation is not reset by a reconstructed,
+            # never-started backend's idle status after coordinator restart.
+            return
         connection = getattr(lane.backend, "connection_status", None)
         if connection:
             try:
-                lane.connection = connection()
+                observed = connection()
             except Exception:
-                lane.connection = {"browser_connection": "unknown"}
+                observed = None
         else:
-            lane.connection = {"browser_connection": "connected"}
-        code = str(result.get("error", {}).get("code", "")).upper()
-        if code in _STOP:
-            lane.stop_code = code
-        # A successful nonstarting status observation can prove a pending gate cleared.
-        if lane.stop_code == "CONSENT_REQUIRED" and self._connected(lane) and lane.connection.get("connection_gate", {}).get("state") in {"connected", "owned_test"}:
-            lane.stop_code = None
+            observed = {"browser_connection": "connected"}
         with self._lock:
-            if lane.stop_code:
-                self._db.execute("INSERT OR REPLACE INTO gates VALUES (?,?)", (lane.id, lane.stop_code))
+            self._apply_connection_evidence(lane, observed, result, source="operation_status")
+
+    def _apply_connection_evidence(self, lane, observed, result, *, source):
+        """Apply fresh attempt proof without converting failure into permission.
+
+        The caller holds only the short registry lock; no browser calls occur.
+        A consent marker belongs to one helper/attempt. Idle, missing helper,
+        deferred status, caller timeout, or a different attempt cannot clear it.
+        """
+        code = str(result.get("error", {}).get("code", "")).upper()
+        connection = observed if isinstance(observed, dict) else lane.connection
+        gate = connection.get("connection_gate", {})
+        gate = gate if isinstance(gate, dict) else {}
+        health = connection.get("read_recovery", {})
+        health = health if isinstance(health, dict) else {}
+        failure_evidence = gate.get("failure", {})
+        failure_evidence = failure_evidence if isinstance(failure_evidence, dict) else {}
+        candidates = [code] if code in _STOP else []
+        subtype_code = {"explicit_denial": "ACCESS_DENIED", "authentication_required": "AUTH_REQUIRED",
+                        "consent_required": "CONSENT_REQUIRED", "dialog_open": "DIALOG_OPEN"}.get(failure_evidence.get("subtype"))
+        if subtype_code:
+            candidates.append(subtype_code)
+        cancellation = gate.get("cancellation", {})
+        if isinstance(cancellation, dict):
+            late_cancel_stop = {"explicit_denial": "ACCESS_DENIED", "authentication_required": "AUTH_REQUIRED",
+                               "consent_required": "CONSENT_REQUIRED", "dialog_open": "DIALOG_OPEN"}.get(cancellation.get("late_failure_subtype"))
+            if late_cancel_stop:
+                candidates.append(late_cancel_stop)
+        if gate.get("state") == "denied" or connection.get("browser_connection") == "access_denied":
+            candidates.append("ACCESS_DENIED")
+        if gate.get("state") == "pending" or connection.get("browser_connection") == "awaiting_authorization":
+            candidates.append("CONSENT_REQUIRED")
+        late_code = str(health.get("last_late_code", "")).upper()
+        if late_code in _STOP:
+            candidates.append(late_code)
+        new_code = lane.stop_code
+        provenance = dict(lane.gate_provenance)
+        candidate = max(candidates, key=self._stop_priority) if candidates else None
+        identity = self._attempt_identity(gate)
+        if candidate and (new_code is None or self._stop_priority(candidate) > self._stop_priority(new_code)):
+            new_code = candidate
+            provenance = {"source": "operation_result" if code == candidate else "observed_gate",
+                          "observed_at": self.wall_clock(), "backend_epoch": str(getattr(lane.backend, "epoch", "")),
+                          **(identity or {})}
+            if isinstance(failure_evidence.get("event_id"), str):
+                provenance["failure_event_id"] = failure_evidence["event_id"]
+        attempt = gate.get("attempt", {})
+        attempt = attempt if isinstance(attempt, dict) else {}
+        same_attempt = (identity is not None and identity["helper_instance"] == provenance.get("helper_instance")
+                        and identity["attempt_id"] == provenance.get("attempt_id"))
+        retirement = None
+        fresh_settled = (gate.get("fresh") is True and gate.get("deferred_for_pending_handler") is False
+                         and attempt.get("settled") is True and same_attempt and self._settled_health(connection))
+        if new_code == "CONSENT_REQUIRED" and fresh_settled and not any(item != "CONSENT_REQUIRED" for item in candidates):
+            if (gate.get("state") == "connected" and connection.get("browser_connection") in {"connected", "owned_test"}
+                    and attempt.get("outcome") == "connected" and attempt.get("terminal_source") == "connect_promise_resolved"):
+                retirement = "same_attempt_connected"
+            elif (gate.get("state") == "failed" and attempt.get("outcome") == "transport_failed"
+                  and attempt.get("terminal_source") in {"node_transport_error", "browser_disconnected"}
+                  and failure_evidence.get("subtype") in {"connection_timeout", "endpoint_unavailable", "transport_disconnected", "connection_failed"}):
+                retirement = "same_attempt_transport_failed"
+        if retirement:
+            evidence = {"reason": retirement, "source": source, "previous": provenance,
+                        "helper_instance": identity["helper_instance"], "attempt_id": identity["attempt_id"],
+                        "outcome": attempt["outcome"], "terminal_source": attempt["terminal_source"],
+                        "failure_event_id": failure_evidence.get("event_id"),
+                        "authorization_granted": False, "actions_reconciled": False}
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                self._db.execute("DELETE FROM gates WHERE worker=? AND code='CONSENT_REQUIRED'", (lane.id,))
+                self._db.execute("INSERT INTO gate_events VALUES (?,?,?,?,?,?)",
+                                 (uuid.uuid4().hex, lane.id, "consent_marker_retired", "CONSENT_REQUIRED",
+                                  json.dumps(evidence, separators=(",", ":")), self.wall_clock()))
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            new_code = None
+            provenance = {"source": "retired", "reason": retirement}
+        elif new_code:
+            self._db.execute("INSERT OR REPLACE INTO gates(worker,code,provenance_json) VALUES (?,?,?)",
+                             (lane.id, new_code, json.dumps(provenance, separators=(",", ":"))))
+        lane.stop_code, lane.gate_provenance = new_code, provenance
+        if isinstance(observed, dict):
+            lane.connection = observed
+            lane.gate_checked_at = self.wall_clock()
+            lane.gate_checked_clock = self.clock()
+            lane.gate_refresh_reason = "observed" if gate.get("fresh") is True else "deferred_or_cached"
+            lane.gate_is_fresh = gate.get("fresh") is True
+        else:
+            lane.gate_refresh_reason = "evidence_unavailable"
+            lane.gate_is_fresh = False
+        if retirement:
+            lane.gate_refresh_reason = retirement
+        elif new_code and new_code != "CONSENT_REQUIRED":
+            lane.gate_refresh_reason = "protected_stop"
+        elif new_code == "CONSENT_REQUIRED" and gate.get("fresh") is True:
+            if gate.get("state") == "pending":
+                lane.gate_refresh_reason = "approval_still_pending"
+            elif not same_attempt:
+                lane.gate_refresh_reason = "legacy_marker_requires_verified_migration" if provenance.get("source") == "legacy_unattributed" else "attempt_identity_mismatch"
+            elif not self._settled_health(connection):
+                lane.gate_refresh_reason = "unsettled_handler_or_protected_late_result"
             else:
-                self._db.execute("DELETE FROM gates WHERE worker=?", (lane.id,))
-        lane.unhealthy = lane.connection.get("browser_connection") in {"reconnect_required", "failed", "unknown"} or code in {
+                lane.gate_refresh_reason = "terminal_failure_not_proven_transport"
+        lane.unhealthy = connection.get("browser_connection") in {"reconnect_required", "failed", "unknown"} or code in {
             "CONNECTION_CLOSED", "DISCONNECTED", "BACKEND_UNAVAILABLE", "TRANSPORT_ERROR", "READ_STALLED", "READ_TIMEOUT"}
 
     def dispatch(self, method, params, actor):
@@ -318,6 +717,8 @@ class PoolSupervisor:
         if not isinstance(params, dict):
             return failure("INVALID_ARGUMENT", "Arguments must be an object.")
         try:
+            if method not in {"receipt", "pause", "resume"}:
+                self._refresh_blocking_gates()
             return self._dispatch(method, params, actor)
         except (sqlite3.Error, OSError):
             self._journal_fault = True
@@ -331,6 +732,8 @@ class PoolSupervisor:
                 if params:
                     return failure("INVALID_ARGUMENT", "Pool status has no arguments.")
                 return self._pool_status(actor)
+            if method == "cancel_connection":
+                return cancel_pending(self, params, actor)
             if method in {"pause", "resume"}:
                 if params:
                     return failure("INVALID_ARGUMENT", "Pause and resume have no arguments.")
@@ -355,6 +758,15 @@ class PoolSupervisor:
                 request = self._db.execute("SELECT * FROM requests WHERE request_id=?", (request_id,)).fetchone()
                 if request and request["actor"] != actor:
                     return failure("REQUEST_OWNER_MISMATCH", "This request belongs to another authenticated actor.")
+                if request and request["kind"] == "cancel":
+                    if method != "receipt":
+                        return failure("REQUEST_ID_REUSED", "This identifier belongs to a cancellation ticket.")
+                    if set(params) != {"request_id"}:
+                        return failure("INVALID_ARGUMENT", "Receipt lookup requires only request_id.")
+                    if request["result_json"]:
+                        return {"ok": True, "kind": "connection_cancellation", "state": request["state"],
+                                "worker_id": request["worker"], "result": json.loads(request["result_json"])}
+                    return failure("CANCELLATION_OUTCOME_UNKNOWN", "The cancellation ticket is unresolved; no replay was dispatched.", ambiguous=True)
                 if request and request["kind"] == "workspace":
                     return failure("REQUEST_ID_REUSED", "This identifier belongs to a workspace ticket.")
                 if request and method in _REQUEST and request["operation"] != method:
@@ -362,29 +774,36 @@ class PoolSupervisor:
             if request:
                 lane = self._lanes[request["worker"]]
             else:
-                lane, error = self._lane_for(actor, allocate=method not in {"receipt", "recovery_status", "recovery_plan"}
-                                             and not self._paused and not (method == "status" and self._gate()))
+                # Status is inspection, not an allocation request. In
+                # particular it must not pin a new client to an idle helper
+                # before that client's first real read can reuse a connection.
+                lane, error = self._lane_for(actor, allocate=method not in {"status", "receipt", "recovery_status", "recovery_plan"}
+                                             and not self._paused, prefer_existing=method == "list_pages")
                 if error:
                     return error
+            if lane.connection.get("browser_connection") == "canceled" and method not in _LOCAL:
+                return failure("CONNECTION_CANCELED", "This connection was explicitly canceled. Select a workspace explicitly; no new helper was started.")
             busy_receipt = False
-            if lane.busy:
+            if lane.busy or lane.gate_refreshing:
                 if method == "status":
                     return {"ok": True, "epoch": lane.snapshot.get("epoch"), "worker_busy": True,
                             "paused": self._paused, "journal_available": not self._journal_fault,
                             "worker_id": lane.id, "browser_connection": lane.connection, "pool": self._pool_status(actor),
-                            "status_observation": "cached_nonstarting"}
+                            "status_observation": "cached_nonstarting", "gate_refreshing": lane.gate_refreshing}
                 if method == "receipt":
                     if set(params) != {"request_id"}:
                         return failure("INVALID_ARGUMENT", "Receipt lookup requires only request_id.")
                     busy_receipt = True
                 else:
                     return failure("WORKER_BUSY", "This worker is processing an earlier call. Independent workers remain available.", ambiguous=bool(request))
+            if method not in _LOCAL and self._connected(lane) and self._pending_backend_work(lane):
+                return failure("WORKER_BUSY", "This approved connection still has pending backend work. Check non-starting status before another read; no new connection was started.")
             if not busy_receipt and method not in _LOCAL and not self._connected(lane):
                 gate = self._gate()
                 if gate and gate != lane.id:
-                    return failure("POOL_APPROVAL_PENDING", "One connection approval or access stop is pending. No second connection will be started.")
+                    return self._gate_failure("One connection approval or access stop is pending. No second connection will be started.")
                 if gate == lane.id and method not in {"recovery_status", "recovery_plan"}:
-                    return failure("POOL_APPROVAL_PENDING", "Inspect this connection's existing approval or access stop before new browser work.")
+                    return self._gate_failure("Inspect this connection's existing approval or access stop before new browser work.")
                 self._starting = lane.id
             if not busy_receipt:
                 lane.busy, lane.busy_since = True, self.clock()
@@ -571,13 +990,14 @@ class PoolSupervisor:
             lane, error = self._lanes[resume], None
             self._db.execute("INSERT OR REPLACE INTO affinity VALUES (?,?,?)", (actor, lane.id, self.wall_clock()))
         else:
-            lane, error = self._lane_for(actor, allocate=True, replace=params.get("replace_unhealthy", False))
+            lane, error = self._lane_for(actor, allocate=True, replace=params.get("replace_unhealthy", False),
+                                         prefer_existing=True, independent=params.get("new_window", False))
         if error:
             return error
-        if lane.busy:
+        if lane.busy or lane.gate_refreshing or (self._connected(lane) and self._pending_backend_work(lane)):
             return failure("WORKER_BUSY", "This worker has an earlier call in progress.")
         if params.get("new_window") and self._gate():
-            return failure("POOL_APPROVAL_PENDING", "Resolve the existing connection gate before creating a managed window.")
+            return self._gate_failure("Resolve the existing connection gate before creating a managed window.")
         self._db.execute("INSERT INTO requests (request_id,actor,worker,operation,kind,state,fingerprint) VALUES (?,?,?,'workspace','workspace','prepared',?)",
                          (request_id, actor, lane.id, fingerprint))
         lane.busy, lane.busy_since = True, self.clock()
@@ -658,7 +1078,7 @@ class PoolSupervisor:
                     if window["id"] in attempted:
                         continue
                     lane = self._lanes[window["worker"]]
-                    if (lane.busy and lane is not requesting_lane) or not lane.controller.is_idle():
+                    if lane.gate_refreshing or (lane.busy and lane is not requesting_lane) or not lane.controller.is_idle():
                         continue
                     targets = json.loads(window["targets_json"])
                     self._prune()
@@ -701,7 +1121,7 @@ class PoolSupervisor:
         with self._lock:
             lanes = [lane for lane in self._lanes.values() if any(lease["actor"] == actor and lease["worker"] == lane.id
                        for lease in self._leases.values()) or self._db.execute("SELECT 1 FROM affinity WHERE actor=? AND worker=?", (actor, lane.id)).fetchone()]
-            if any(lane.busy for lane in lanes):
+            if any(lane.busy or lane.gate_refreshing for lane in lanes):
                 return failure("WORKER_BUSY", "The original actor's worker is still processing an operation.")
             for lane in lanes:
                 lane.busy, lane.busy_since = True, self.clock()

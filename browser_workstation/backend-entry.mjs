@@ -31,20 +31,35 @@ class ConsentConnectionGate {
     this.pending = undefined;
     this.attemptCount = 0;
     this.failure = undefined;
+    this.helperInstance = globalThis.crypto.randomUUID();
+    this.attemptId = null;
+    this.attemptSettled = false;
+    this.attemptOutcome = 'idle';
+    this.terminalSource = 'none';
+    this.transportCode = null;
+    this.cancellation = undefined;
   }
-  fail(error, phase) {
+  fail(error, phase, disconnected = false, lateOutcome = 'rejected') {
     // Classification is fixed and intentionally excludes raw messages, URLs,
     // browser titles and credentials. A lifecycle ID is correlation, not auth.
     // Upstream BrowserManager wraps connect errors in a generic message.
     // Inspect bounded causes locally so an explicit denial is never erased
     // by that wrapper; none of the raw strings enter the returned metadata.
-    const messages = [];
+    const messages = [], codes = [], names = [], causes = [error];
     const seen = new Set();
-    for (let cause = error; cause && messages.length < 8 && !seen.has(cause); cause = cause.cause) {
+    while (causes.length && seen.size < 16) {
+      const cause = causes.shift();
+      if (!cause || seen.has(cause)) continue;
       seen.add(cause); messages.push(String(cause.message ?? '').slice(0, 8192));
+      if (typeof cause.code === 'string') codes.push(cause.code);
+      if (typeof cause.name === 'string') names.push(cause.name);
+      // The pinned ws transport rejects with ErrorEvent; its OS error lives
+      // in .error rather than Error.cause. Neither raw value is returned.
+      if (cause.cause) causes.push(cause.cause);
+      if (cause.error) causes.push(cause.error);
     }
     const message = messages.join(' ').toLowerCase();
-    const subtype = /access denied|permission denied|user rejected|consent denied|consent declined|policy denied|blocked by policy/.test(message)
+    const subtype = /access denied|permission denied|user rejected|consent denied|consent declined|policy denied|blocked by policy|not authorized|unauthorized|forbidden|not allowed|unexpected server response: (401|403)/.test(message) || codes.some(code => ['EACCES','EPERM'].includes(code))
       ? 'explicit_denial' : /authentication|sign.in required/.test(message) ? 'authentication_required'
       : /consent required|approval required/.test(message) ? 'consent_required'
       : /dialog.*open/.test(message) ? 'dialog_open'
@@ -52,24 +67,105 @@ class ConsentConnectionGate {
       : /econnrefused|could not connect|cannot connect/.test(message) ? 'endpoint_unavailable'
       : /disconnect|socket|connection closed|connection lost/.test(message) ? 'transport_disconnected'
       : 'connection_failed';
+    const protectedStop = ['explicit_denial','authentication_required','consent_required','dialog_open'].includes(subtype);
+    const networkCodes = ['ECONNRESET','ECONNREFUSED','ECONNABORTED','EPIPE','ETIMEDOUT','ENOTFOUND',
+      'EHOSTUNREACH','ENETUNREACH','ENOENT','ERR_SOCKET_CLOSED','ERR_STREAM_DESTROYED'];
+    const transportCode = codes.find(code => networkCodes.includes(code)) ??
+      (names.includes('TargetCloseError') || names.includes('ConnectionClosedError') ? 'CDP_CONNECTION_CLOSED' : null);
+    this.attemptSettled = true;
+    if (this.cancellation) {
+      // Reserving cancellation is not cancellation of BrowserManager's pending
+      // promise. Keep its eventual result, including protected stops, visible
+      // without reviving the connection or erasing the reservation.
+      this.cancellation.late_outcome = lateOutcome;
+      this.cancellation.late_failure_subtype = subtype;
+      return;
+    }
+    this.attemptOutcome = protectedStop ? 'protected_stop' : disconnected || transportCode && !causes.length ? 'transport_failed' : 'unknown_failed';
+    this.terminalSource = protectedStop ? 'protected_error' : disconnected ? 'browser_disconnected'
+      : transportCode && !causes.length ? 'node_transport_error' : 'unclassified_error';
+    this.transportCode = this.terminalSource === 'node_transport_error' ? transportCode : null;
     this.state = subtype === 'explicit_denial' ? 'denied' : 'failed';
     if (!this.failure) this.failure = {subtype, phase,
       timestamp: new Date().toISOString(), event_id: globalThis.crypto.randomUUID()};
   }
-  status(start = false) {
+  cancelConnection(params) {
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!params || typeof params !== 'object' || Array.isArray(params) ||
+        Object.keys(params).sort().join(',') !== 'expected_attempt_id,expected_helper_instance,request_id' ||
+        typeof params.expected_helper_instance !== 'string' || !uuid.test(params.expected_helper_instance) ||
+        typeof params.expected_attempt_id !== 'string' || !uuid.test(params.expected_attempt_id) ||
+        typeof params.request_id !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(params.request_id)) {
+      throw new Error('Invalid bounded connection cancellation request.');
+    }
+    const result = code => ({ok: code === 'CANCELLATION_RESERVED', code,
+      helper_instance: this.helperInstance, attempt_id: this.attemptId, request_id: params.request_id,
+      cancellation_reserved: code === 'CANCELLATION_RESERVED',
+      helper_exit_required: code === 'CANCELLATION_RESERVED',
+      connection_promise_cancelled: false, browser_close_requested: false, replacement_started: false});
+    if (params.expected_helper_instance !== this.helperInstance || params.expected_attempt_id !== this.attemptId) {
+      return result('ATTEMPT_IDENTITY_CHANGED');
+    }
+    if (this.cancellation) {
+      return result(this.cancellation.request_id === params.request_id ? 'CANCELLATION_RESERVED' : 'CANCEL_REQUEST_CONFLICT');
+    }
+    if (this.failure && ['explicit_denial','authentication_required','consent_required','dialog_open'].includes(this.failure.subtype)) {
+      return result('CANCEL_PROTECTED_STOP');
+    }
+    if (this.state !== 'pending' || this.attemptSettled || !this.pending || this.failure) {
+      return result('CANCEL_NOT_PENDING');
+    }
+    // This synchronous identity check and reservation is the race boundary.
+    // The parent must still retire its exact owned helper and verify exit/drain.
+    // No connected browser, approved worker, or replacement is selected here.
+    this.cancellation = {request_id: params.request_id, late_outcome: 'none', late_failure_subtype: null};
+    this.state = 'cancellation_reserved';
+    this.attemptOutcome = 'cancellation_reserved';
+    this.terminalSource = 'explicit_cancel_request';
+    this.transportCode = null;
+    return result('CANCELLATION_RESERVED');
+  }
+  status(start = false, includeAttempt = false) {
     if (this.state === 'connected' && !this.browser?.connected) {
-      this.fail(new Error('Connection lost'), 'connected_transport');
+      this.fail(new Error('Connection lost'), 'connected_transport', true);
     }
     if (start && this.state === 'idle') {
       this.state = 'pending';
       this.attemptCount += 1;
+      this.attemptId = globalThis.crypto.randomUUID();
+      this.attemptOutcome = 'pending';
       // Exactly one live attempt, independent of any individual tool deadline.
       // Its resolution is consumed even if the requesting client goes away.
-      this.pending = Promise.resolve().then(() => this.connect()).then(browser => {
+      this.pending = Promise.resolve().then(() => {
+        if (this.cancellation) {
+          // A reservation before the scheduled first call must not launch a
+          // connection afterward. No BrowserManager promise existed to abort.
+          this.attemptSettled = true;
+          this.cancellation.late_outcome = 'not_started';
+          return undefined;
+        }
+        return this.connect();
+      }).then(async browser => {
+        if (this.cancellation) {
+          if (this.cancellation.late_outcome === 'not_started') return;
+          this.attemptSettled = true;
+          this.cancellation.late_outcome = 'detach_pending';
+          try {
+            // Detach only this late client. Never close Chrome or an approved
+            // connection, and never expose this browser to ordinary handlers.
+            await browser.disconnect();
+            this.cancellation.late_outcome = 'detached';
+          } catch (error) {
+            this.fail(error, 'connection_attempt', false, 'detach_failed');
+          }
+          return;
+        }
         this.browser = browser;
-        if (browser.connected) this.state = 'connected';
-        else this.fail(new Error('Connection lost'), 'connection_attempt');
-        browser.once('disconnected', () => { this.fail(new Error('Connection lost'), 'connected_transport'); });
+        if (browser.connected) {
+          this.state = 'connected'; this.attemptSettled = true;
+          this.attemptOutcome = 'connected'; this.terminalSource = 'connect_promise_resolved';
+        } else this.fail(new Error('Connection lost'), 'connection_attempt', true);
+        browser.once('disconnected', () => { this.fail(new Error('Connection lost'), 'connected_transport', true); });
       }, error => {
         // Preserve an explicit denial instead of disguising it as a socket
         // failure. Never forward the raw message (it may contain page data).
@@ -77,12 +173,17 @@ class ConsentConnectionGate {
       });
     }
     return {state: this.state, attempt_count: this.attemptCount,
-      ...(this.failure ? {failure: {...this.failure}} : {})};
+      ...(this.failure ? {failure: {...this.failure}} : {}),
+      ...(this.cancellation ? {cancellation: {...this.cancellation}} : {}),
+      ...(includeAttempt ? {attempt: {helper_instance: this.helperInstance, attempt_id: this.attemptId,
+        settled: this.attemptSettled, outcome: this.attemptOutcome,
+        terminal_source: this.terminalSource, transport_code: this.transportCode}} : {})};
   }
   async requireConnected() {
     if (this.status().state !== 'connected') {
       if (this.state === 'denied') throw new Error('Access denied: the browser rejected this connection; no automatic retry.');
       if (this.state === 'pending') throw new Error('Consent required: the existing browser approval request is pending.');
+      if (this.state === 'cancellation_reserved') throw new Error('Connection cancellation reserved: exact owned helper exit is still required; no automatic retry.');
       throw new Error('Connection lost: explicit browser connection or reconnect is required; no automatic retry.');
     }
     return this.browser;
@@ -112,11 +213,35 @@ try {
   McpContext.create = originalCreate;
 }
 
+// BEGIN CONNECTION_GATE_RPC
+const cancellationRequestSchema = zod.object({expected_helper_instance: zod.string().uuid(),
+  expected_attempt_id: zod.string().uuid(), request_id: zod.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/)}).strict();
 server.server.server.setRequestHandler('workstation/connection_status', {
   params: zod.object({start: zod.boolean()}).strict(),
   result: zod.object({state: zod.string(), attempt_count: zod.number().int().nonnegative(),
-    failure: zod.object({subtype: zod.string(), phase: zod.string(), timestamp: zod.string(), event_id: zod.string()}).strict().optional()}).strict(),
-}, async params => consentGate ? consentGate.status(params.start) : {state: 'not_applicable', attempt_count: 0});
+    failure: zod.object({subtype: zod.string(), phase: zod.string(), timestamp: zod.string(), event_id: zod.string()}).strict().optional(),
+    cancellation: zod.object({request_id: zod.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/),
+      late_outcome: zod.enum(['none','not_started','detach_pending','detached','detach_failed','rejected']),
+      late_failure_subtype: zod.enum(['explicit_denial','authentication_required','consent_required','dialog_open',
+        'connection_timeout','endpoint_unavailable','transport_disconnected','connection_failed']).nullable()}).strict().optional(),
+    attempt: zod.object({helper_instance: zod.string(), attempt_id: zod.string().nullable(), settled: zod.boolean(),
+      outcome: zod.string(), terminal_source: zod.string(), transport_code: zod.string().nullable()}).strict().optional()}).strict(),
+}, async params => consentGate ? consentGate.status(params.start, true) : {state: 'not_applicable', attempt_count: 0});
+
+server.server.server.setRequestHandler('workstation/cancel_connection', {
+  params: cancellationRequestSchema,
+  result: zod.object({ok: zod.boolean(), code: zod.enum(['CANCELLATION_RESERVED','ATTEMPT_IDENTITY_CHANGED',
+    'CANCEL_NOT_PENDING','CANCEL_PROTECTED_STOP','CANCEL_REQUEST_CONFLICT','NOT_APPLICABLE']),
+    helper_instance: zod.string().uuid().nullable(), attempt_id: zod.string().uuid().nullable(),
+    request_id: zod.string().min(1).max(128).regex(/^[A-Za-z0-9_.:-]+$/),
+    cancellation_reserved: zod.boolean(), helper_exit_required: zod.boolean(),
+    connection_promise_cancelled: zod.boolean().refine(value => value === false),
+    browser_close_requested: zod.boolean().refine(value => value === false),
+    replacement_started: zod.boolean().refine(value => value === false)}).strict(),
+}, async params => consentGate ? consentGate.cancelConnection(params) : {ok: false, code: 'NOT_APPLICABLE',
+  helper_instance: null, attempt_id: null, request_id: params.request_id, cancellation_reserved: false,
+  helper_exit_required: false, connection_promise_cancelled: false, browser_close_requested: false, replacement_started: false});
+// END CONNECTION_GATE_RPC
 
 // BEGIN STATEFUL_READ_QUEUE
 // Snapshot response processing owns an upstream page queue until it completes.

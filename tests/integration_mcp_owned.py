@@ -83,7 +83,7 @@ async def run():
                 second_status = await call(second, 'status')
                 async with adapter(pipe, actor) as first:
                     inventory = await first.list_tools()
-                    check('real_mcp_negotiated_25_tools', len(inventory.tools) == 25)
+                    check('real_mcp_negotiated_29_tools', len(inventory.tools) == 29)
                     status = await call(first, 'status')
                     check('status_exposes_bound_persistent_actor', status.get('ok') and
                           status['client_id'] == actor and status['actor_identity_persistent'])

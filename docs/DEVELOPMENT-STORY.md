@@ -8,20 +8,20 @@ Action receipts and safe retries became engineering requirements in service of t
 
 ## What changed in use
 
-On November 29, James estimated his earlier experience at roughly 60–70% of browser tasks working and described recent XyFlow use as working 100% of the time. This is his reported experience, not an instrumented success-rate comparison. No fixed task count or observation window was recorded, and the improvement has not been isolated to one change.
+On November 29, James estimated his earlier experience at roughly 60–70% of browser tasks working and described recent XyFlow use as working 100% of the time. This is a dated report of his experience, not an instrumented success-rate comparison. No fixed task count or observation window was recorded, and the improvement has not been isolated to one change. The later December 2 failures below qualify that early report and drove additional work.
 
 Several implemented changes address the failures he described:
 
 | Repeated interruption | How XyFlow addresses it |
 |---|---|
-| Browser control stopped while Chrome itself was available | A Chrome DevTools MCP backend and shared coordinator provide a different control path, with explicit connection status. |
+| The browser connection failed while Chrome itself remained available | A Chrome DevTools MCP backend and shared coordinator expose connection state and supported repair for eligible transport failures. |
 | A connection request timed out while its Allow prompt was still pending | A consent gate retains one live connection attempt; ordinary calls do not silently start another approval attempt. |
 | A changed page or editor could no longer be read or verified | Fresh observations, document identity handling, and editor-frame fixes repair specific stale-state failures. |
 | A slow read led to a reconnect and another consent prompt | Recovery distinguishes pending reads from transport loss and keeps eligible in-flight work on its existing connection. |
 | The agent returned an error and left troubleshooting to James | Recovery tools and client instructions provide bounded next steps and require checking the actual task result. |
 | The same limitations kept resurfacing across agents | Capability discovery, a shared backlog, and regression tests preserve and distribute what each iteration learned. |
 
-These are documented mechanisms, not a measured allocation of the reliability gain. Popups were part of the original problem; XyFlow does not disable Windows authentication, and genuine Chrome consent can still recur.
+These are documented mechanisms, not a measured allocation of the reliability gain. A stale-document verification failure inside XyFlow differs from a URL-policy rejection by a host desktop runtime. Repairing the former does not resolve the latter. Popups were part of the original problem; XyFlow does not disable Windows authentication, and genuine Chrome consent can still recur.
 
 Representative implementation and regression evidence: the [connection consent gate and editor-frame proof](../browser_workstation/backend-entry.mjs), [bounded read recovery and post-action observations](../browser_workstation/core.py), [connection-attempt tests](../tests/test_backend_recovery_node.py), [read-recovery tests](../tests/test_core_recovery.py), and [editor verification tests](../tests/test_backend_editors.py).
 
@@ -167,6 +167,12 @@ The public source fingerprint is an integrity comparison, not a digital signatur
 
 That distinction is part of the project's standard: a record should say what was observed, what changed, and what remains unproven.
 
+### A clean machine challenged the tests
+
+The first public Windows CI run installed successfully on Python 3.12 and 3.13, then failed two assertions on each runner. The runner supplied a short temporary-directory alias while the controller returned the canonical full path. Both named the same directory. Local testing had not exposed that difference.
+
+The correction was in the tests: compare against the resolved path while retaining exact scope and identity checks. The application was not changed to accept arbitrary paths, and the failed CI record remains visible. This is why a clean-runner check matters even after a large local suite passes.
+
 ## December 2 — Keep one session's recovery from blocking the others
 
 **Observed problem.** With several agents using the workstation, a failed connection and two unresolved actions from other sessions prevented a new task from recovering. The original reconnect guard protected shared work, but its interaction with reconciliation created a circular dependency: resolving an action needed the connection that could not yet be repaired.
@@ -177,8 +183,26 @@ That distinction is part of the project's standard: a record should say what was
 
 **Engineering lesson.** Individually sensible checks need testing in combination under concurrent use. The new coverage exercises that composition, including timed-out input with zero outstanding caller entries, foreign unresolved actions, helper replacement, worker saturation and retained ownership. The [detailed design record](CONCURRENT-RECOVERY.md) preserves the observed cause, tradeoffs and limitations without publishing private session data.
 
-### A clean machine challenged the tests
+### An ended approval attempt retained a live-looking marker
 
-The first public Windows CI run installed successfully on Python 3.12 and 3.13, then failed two assertions on each runner. The runner supplied a short temporary-directory alias while the controller returned the canonical full path. Both named the same directory. Local testing had not exposed that difference.
+**Observed problem.** A user-authorized browser restart ended a connection attempt, but the pool retained its earlier approval-pending marker. The connection owner's fresh diagnostics reported a settled transport failure while other actors saw cached consent state.
 
-The correction was in the tests: compare against the resolved path while retaining exact scope and identity checks. The application was not changed to accept arbitrary paths, and the failed CI record remains visible. This is why a clean-runner check matters even after a large local suite passes.
+**Change.** Version 0.5.1 adds bounded, non-starting diagnostic refresh and helper/attempt-specific terminal evidence. An obsolete marker can be retired after a proved ordinary transport failure; an active approval, unknown outcome or protected stop remains distinct. A narrow offline migration covers the older persisted marker without changing any original action outcome. The [approval-lifecycle record](APPROVAL-LIFECYCLE.md) details the conditions and regression coverage.
+
+**Evidence.** The frozen source run passed 798 Python tests with zero skips, including disposable Chrome and socket lifecycle tests, plus 43 native-wrapper fixtures. That establishes the tested source behavior, not a successful connection in an existing signed-in profile.
+
+### Reassess the diagnosis at every layer
+
+Acceptance testing also encountered a genuine new Chrome permission request and a separate host desktop-runtime URL-verification rejection. The runtime stopped before supplying the observation needed to interact with that dialog. XyFlow's wrapper classified and preserved the returned stop; it did not originate the upstream URL error. Explaining all of these conditions simply as a forbidden Allow click or a broken connection was too broad.
+
+The recovery cycle and stale approval marker were still independently demonstrated controller defects. Their fixes remain justified by their reproductions. The pool's broader architecture serves concurrent work, but independent helpers share browser-level consent. A later cross-client check found that a fresh actor could start another consent-requiring helper even though an existing worker was connected. That finding prompted the 0.5.2 routing correction below; multi-client live acceptance remains separate. One connected worker is insufficient evidence of restoration for every agent.
+
+This review makes the acceptance criterion more precise: preserve genuine pending attempts, prefer a usable established connection for unrelated new work, retain isolation when it is needed, and verify actual page access from distinct actors. Source tests, installed identity, connected status and completed browser interactions are reported as separate stages.
+
+## December 2, 2026 — Reusing approval without losing coordination
+
+**Observed problem.** A new client could allocate a helper during a status check, then request a redundant Chrome connection even though another helper was already approved. A sign-in-page read also returned a generic access refusal before any saved-password interaction, making the origin hard to diagnose.
+
+**Change.** Version 0.5.2 keeps status read-only, prefers approved connections, lets independent tabs share them with target-specific fences, and returns busy instead of starting another consent attempt. A separate explicit cancellation operation binds the exact worker, helper and attempt, retains a durable ticket, and requires helper exit and final reader drain. Bounded diagnostic tokens distinguish refusal origins without logging private page content.
+
+**Verification boundary.** Controlled multi-client, disposable Chrome, subprocess and restart tests cover these contracts. A prior live 0.5.1 new-tab test is recorded separately; it does not establish installed 0.5.2 behavior or successful account login. See [connection reuse and cancellation](CONNECTION-REUSE.md).

@@ -156,7 +156,7 @@ class FeedbackMCPTests(unittest.IsolatedAsyncioTestCase):
         client = Client()
         server = create_server(client)
         tools = {t.name: t for t in await server.list_tools()}
-        self.assertEqual(len(tools), 28)
+        self.assertEqual(len(tools), 29)
         self.assertTrue(tools["browser_feedback_list"].annotations.readOnlyHint)
         self.assertFalse(tools["browser_report_feedback"].annotations.readOnlyHint)
         self.assertTrue(tools["browser_recovery_plan"].annotations.readOnlyHint)

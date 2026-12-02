@@ -30,7 +30,7 @@ class MCPContractTests(unittest.IsolatedAsyncioTestCase):
             "browser_reconcile","browser_pause","browser_resume","browser_reconnect","browser_press_key","browser_drag",
             "browser_renew","browser_reconcile_closed","browser_recovery_status","browser_recovery_plan",
             "browser_report_feedback","browser_feedback_list","browser_feedback_update",
-            "browser_pool_status","browser_workspace","browser_repair_connection"})
+            "browser_pool_status","browser_workspace","browser_repair_connection","browser_cancel_connection"})
         self.assertFalse(any(s in name for name in names for s in ('shell','eval','password','credential','native')))
 
     async def test_read_only_status_metadata(self):
@@ -107,7 +107,7 @@ class StdioIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     async with ClientSession(read,write) as session:
                         await session.initialize()
                         listed = {t.name:t for t in (await session.list_tools()).tools}
-                        self.assertEqual(len(listed),28)
+                        self.assertEqual(len(listed),29)
                         self.assertEqual(listed['browser_acquire'].inputSchema['properties']['ttl']['maximum'],120)
                         self.assertEqual(listed['browser_press_key'].inputSchema['properties']['request_id']['pattern'],r'^[A-Za-z0-9_.:-]+$')
                         click_schema = listed['browser_click'].inputSchema
@@ -139,7 +139,7 @@ class StdioIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 async with ClientSession(read,write) as session:
                     await session.initialize()
                     tools=await session.list_tools()
-                    self.assertEqual(len(tools.tools),28)
+                    self.assertEqual(len(tools.tools),29)
                     result=await session.call_tool('browser_status',{})
                     self.assertFalse(result.isError)
                     text=''.join(c.text for c in result.content if c.type=='text')

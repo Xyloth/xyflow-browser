@@ -14,7 +14,7 @@ _TOOL_NAMES = tuple(sorted("browser_" + name for name in (
     "upload", "screenshot", "acquire", "renew", "release", "receipt", "reconcile",
     "reconcile_closed", "pause", "resume", "reconnect", "press_key", "drag",
     "recovery_status", "recovery_plan", "feedback_report", "feedback_list", "feedback_update",
-    "repair_connection", "pool_status", "workspace")))
+    "repair_connection", "pool_status", "workspace", "cancel_connection")))
 # Public MCP spelling reads naturally; the wire method remains feedback_report.
 _TOOL_NAMES = tuple(sorted(name.replace("browser_feedback_report", "browser_report_feedback") for name in _TOOL_NAMES))
 _CAPABILITY_IDS = (
@@ -28,6 +28,7 @@ _CAPABILITY_IDS = (
     "durable_failure_and_idea_log", "supported_native_recovery_skill",
     "observation_first_connection_repair", "independent_worker_pool", "managed_workspace_affinity",
     "connection_aware_recovery_plans", "opaque_owner_liveness",
+    "approved_connection_preference", "attempt_bound_connection_cancellation", "bounded_denial_provenance",
 )
 
 

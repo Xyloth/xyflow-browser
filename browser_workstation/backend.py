@@ -27,6 +27,9 @@ from .errors import BrowserError
 MAX_FRAME = 24 * 1024 * 1024
 MAX_SNAPSHOT_NODES = 10000
 _EOF = object()
+_TRANSPORT_CODES = {"ECONNRESET", "ECONNREFUSED", "ECONNABORTED", "EPIPE", "ETIMEDOUT", "ENOTFOUND",
+                    "EHOSTUNREACH", "ENETUNREACH", "ENOENT", "ERR_SOCKET_CLOSED", "ERR_STREAM_DESTROYED", "CDP_CONNECTION_CLOSED"}
+_GATE_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 def _identity_diagnostics(raw):
@@ -44,6 +47,14 @@ def _identity_diagnostics(raw):
         if type(value) is int and 0 <= value <= MAX_SNAPSHOT_NODES:
             result[key] = value
     return result
+
+
+def _provenance_error(code, message, *, phase, reason, ambiguous=False):
+    """Attach fixed diagnostic tokens without exposing an upstream message or URL."""
+    error = BrowserError(code, message, ambiguous=ambiguous)
+    error.diagnostics = {"phase": phase, "reason": reason}
+    return error
+
 
 # Page input only. Text belongs in fill(); browser chrome, OS shortcuts, held
 # keys and clipboard/password-manager interaction are not exposed here.
@@ -124,15 +135,19 @@ def classify_failure(text: str, mutation: bool) -> BrowserError:
     """Classify without returning raw backend text (which may contain secrets)."""
     t = text.lower()
     if any(x in t for x in ("open dialog", "dialog is open", "dialog blocked")):
-        return BrowserError("dialog_open", "A page dialog is open; inspect it through an authorized dialog capability. The connection is retained.", ambiguous=mutation)
+        return _provenance_error("dialog_open", "A page dialog is open; inspect it through an authorized dialog capability. The connection is retained.",
+                                 phase="upstream_error", reason="upstream_dialog_open", ambiguous=mutation)
     if "consent required" in t:
-        return BrowserError("consent_required", "The existing Chrome connection approval is still pending; no additional attempt was started.", ambiguous=mutation)
+        return _provenance_error("consent_required", "The existing Chrome connection approval is still pending; no additional attempt was started.",
+                                 phase="upstream_error", reason="upstream_consent_required", ambiguous=mutation)
     if "authentication required" in t:
-        return BrowserError("authentication_required", "The requested operation requires authentication; the controller will not dismiss or bypass it.", ambiguous=mutation)
+        return _provenance_error("authentication_required", "The requested operation requires authentication; the controller will not dismiss or bypass it.",
+                                 phase="upstream_error", reason="upstream_authentication_required", ambiguous=mutation)
     if any(x in t for x in ("could not find option with text", 'require "true" or "false"')):
         return BrowserError("invalid_control_value", "The control does not accept this value; inspect its current choices and state.", ambiguous=mutation)
     if any(x in t for x in ("not allowed", "access denied", "cannot be scripted", "permission denied", "user rejected", "consent denied", "consent declined", "policy denied", "policy violation", "blocked by policy", "blocked by security", "blocked by blocklist", "denied by policy")):
-        return BrowserError("access_denied", "The browser denied this operation; no fallback or automatic retry is allowed.", ambiguous=mutation)
+        return _provenance_error("access_denied", "The browser denied this operation; no fallback or automatic retry is allowed.",
+                                 phase="upstream_error", reason="upstream_permission_denied", ambiguous=mutation)
     if "drag endpoints cannot both be fully visible" in t:
         return BrowserError("drag_not_visible", "Both drag endpoints must fit visibly before drag input; observe again and use keyboard reordering when available.", ambiguous=mutation)
     if "could not connect to chrome" in t:
@@ -776,6 +791,10 @@ class GoogleBackend:
         self._connection_state = "idle"
         self._connection_attempt_count = 0
         self._connection_failure = None
+        self._connection_attempt = None
+        self._connection_cancellation = None
+        self._connection_cancel_in_progress = False
+        self._connection_cancel_receipts = {}
         self._managed_windows = {}
 
     def _read_enrollment(self):
@@ -820,7 +839,7 @@ class GoogleBackend:
         # all-pending-set retirement grace and make explicit recovery elusive.
         # Retain cached gate provenance and use pure local health until every
         # earlier handler has settled (or explicit proven retirement occurs).
-        gate_deferred = isinstance(local_health, dict) and (
+        gate_deferred = self._connection_cancel_in_progress or isinstance(local_health, dict) and (
             local_health.get("state") in {"draining", "stalled"} or
             type(local_health.get("outstanding_request_count")) is int and local_health["outstanding_request_count"] > 0)
         if self.mode == "enrolled" and connected and not gate_deferred:
@@ -835,7 +854,7 @@ class GoogleBackend:
                 pass
         connected = self._rpc is not None and not self._rpc.closed and not self._rpc.tainted and self._rpc.process.poll() is None
         browser_state = self._connection_state if self.mode == "enrolled" else "owned_test"
-        if self.mode == "enrolled" and self._rpc is not None and not connected:
+        if self.mode == "enrolled" and self._rpc is not None and not connected and browser_state not in {"canceled", "cancellation_reserved"}:
             browser_state = "reconnect_required"
         return {"mode": self.mode, "web_scope": self.web_scope, "transport": "connected" if connected else ("not_started" if self._rpc is None else "disconnected"),
                 "browser_owned": self._browser is not None and self._browser.poll() is None,
@@ -843,7 +862,9 @@ class GoogleBackend:
                 "connection_gate": {"state": {"awaiting_authorization": "pending", "reconnect_required": "failed"}.get(browser_state, browser_state),
                                     "attempt_count": self._connection_attempt_count, "fresh": gate_fresh,
                                     "deferred_for_pending_handler": gate_deferred,
-                                    **({"failure": self._connection_failure} if self._connection_failure else {})},
+                                    **({"failure": self._connection_failure} if self._connection_failure else {}),
+                                    **({"attempt": self._connection_attempt} if self._connection_attempt else {}),
+                                    **({"cancellation": self._connection_cancellation} if self._connection_cancellation else {})},
                 "read_recovery": self._rpc.health() if self._rpc is not None and hasattr(self._rpc, "health") else
                     {"state": "not_started", "pending_read_count": 0, "automatic_reconnect_allowed": False},
                 "enrollment": enrollment}
@@ -851,7 +872,8 @@ class GoogleBackend:
     def _check_url(self, url):
         destination = origin(url)
         if self.web_scope != "all_http_https" and destination not in self.allowed_origins:
-            raise BrowserError("access_denied", "The destination is outside this controller's configured origins.")
+            raise _provenance_error("access_denied", "The destination is outside this controller's configured origins.",
+                                    phase="enrollment_scope", reason="destination_origin_outside_scope")
         return url
 
     def _launch_browser(self):
@@ -925,6 +947,8 @@ class GoogleBackend:
 
     def _start(self):
         if self.mode == "enrolled":
+            if self._connection_state in {"cancellation_reserved", "canceled"}:
+                raise self._connection_required()
             _, digest = self._read_enrollment()
             if digest != self._enrollment_digest:
                 raise BrowserError("not_enrolled", "The enrollment receipt changed; construct a new reviewed connection before continuing.")
@@ -957,7 +981,10 @@ class GoogleBackend:
             raise
 
     def _connection_required(self, *, ambiguous=False):
-        if self._connection_state == "awaiting_authorization":
+        if self._connection_state in {"cancellation_reserved", "canceled"}:
+            message = "This exact connection attempt entered explicit cancellation. No replacement or browser input is started automatically."
+            code = "connection_canceled" if self._connection_state == "canceled" else "connection_cancel_pending"
+        elif self._connection_state == "awaiting_authorization":
             message = "Chrome's existing Allow request is still pending. Approve that request, then read again; this controller will reuse the same connection attempt."
             code = "consent_required"
         elif self._connection_state == "access_denied":
@@ -971,7 +998,7 @@ class GoogleBackend:
     def _ensure_browser_connection(self):
         if self.mode != "enrolled":
             return
-        if self._connection_state in {"reconnect_required", "access_denied"}:
+        if self._connection_state in {"reconnect_required", "access_denied", "cancellation_reserved", "canceled"}:
             raise self._connection_required()
         try:
             result = self._rpc.request("workstation/connection_status", {"start": self._connection_state == "idle"})
@@ -986,14 +1013,16 @@ class GoogleBackend:
             raise self._connection_required()
 
     def _record_connection_gate(self, result):
+        # Validate the complete response before replacing any accepted evidence.
+        # In particular, malformed provenance must not erase a prior denial or
+        # advertise a connected state paired with an older pending attempt.
         state = result.get("state") if isinstance(result, dict) else None
         count = result.get("attempt_count") if isinstance(result, dict) else None
-        if state not in ("idle", "pending", "connected", "failed", "denied") or type(count) is not int or count not in (0, 1) or \
+        if state not in ("idle", "pending", "connected", "failed", "denied", "cancellation_reserved") or type(count) is not int or count not in (0, 1) or \
                 (state == "idle" and count != 0) or (state != "idle" and count != 1):
-            self._connection_state = "reconnect_required"
             raise BrowserError("protocol_error", "The connection gate returned an invalid state; no additional connection attempt was started.")
-        self._connection_state = {"pending": "awaiting_authorization", "failed": "reconnect_required", "denied": "access_denied"}.get(state, state)
-        self._connection_attempt_count = count
+        next_state = {"pending": "awaiting_authorization", "failed": "reconnect_required", "denied": "access_denied"}.get(state, state)
+        next_failure = self._connection_failure
         failure = result.get("failure")
         if failure is not None:
             if (not isinstance(failure, dict) or set(failure) != {"subtype", "phase", "timestamp", "event_id"} or
@@ -1003,9 +1032,70 @@ class GoogleBackend:
                     not isinstance(failure.get("event_id"), str) or not re.fullmatch(r"[0-9a-f-]{36}", failure["event_id"]) or
                     state not in {"failed", "denied"}):
                 raise BrowserError("protocol_error", "The connection failure metadata is invalid.")
-            self._connection_failure = dict(failure)
-        elif state in {"idle", "connected", "pending"}:
-            self._connection_failure = None
+            next_failure = dict(failure)
+        elif state in {"idle", "connected", "pending", "cancellation_reserved"}:
+            next_failure = None
+        # A reservation is not an exited helper. Its late result must remain
+        # explicit, including any denial delivered after the reservation.
+        cancellation = result.get("cancellation")
+        next_cancellation = None
+        if state == "cancellation_reserved":
+            from .connection_cancel import validate_cancellation_metadata
+            next_cancellation = validate_cancellation_metadata(cancellation)
+            if (self._connection_failure or {}).get("subtype") in {"explicit_denial", "authentication_required", "consent_required", "dialog_open"}:
+                raise BrowserError("protocol_error", "A cancellation reservation cannot replace an accepted protected stop.")
+        elif cancellation is not None:
+            raise BrowserError("protocol_error", "Cancellation metadata contradicts the connection state.")
+        prior_cancellation = self._connection_cancellation
+        if prior_cancellation is not None and (next_cancellation is None or
+                prior_cancellation["request_id"] != next_cancellation["request_id"] or
+                prior_cancellation["late_failure_subtype"] is not None and prior_cancellation["late_failure_subtype"] != next_cancellation["late_failure_subtype"] or
+                prior_cancellation["late_outcome"] != "none" and next_cancellation["late_outcome"] == "none"):
+            raise BrowserError("protocol_error", "Accepted cancellation evidence cannot be replaced or erased.")
+        attempt = result.get("attempt")
+        if attempt is None:
+            if state == "cancellation_reserved":
+                raise BrowserError("protocol_error", "A cancellation reservation requires exact attempt evidence.")
+            # Legacy helpers have no lifecycle proof. Never manufacture an
+            # authoritative terminal outcome from a cached message/subtype.
+            next_attempt = None
+        else:
+            keys = {"helper_instance", "attempt_id", "settled", "outcome", "terminal_source", "transport_code"}
+            if (not isinstance(attempt, dict) or set(attempt) != keys or
+                    not isinstance(attempt.get("helper_instance"), str) or not _GATE_UUID.fullmatch(attempt["helper_instance"]) or
+                    type(attempt.get("settled")) is not bool or
+                    not isinstance(attempt.get("outcome"), str) or not isinstance(attempt.get("terminal_source"), str) or
+                    attempt.get("outcome") not in {"idle", "pending", "connected", "transport_failed", "protected_stop", "unknown_failed", "cancellation_reserved"} or
+                    attempt.get("terminal_source") not in {"none", "connect_promise_resolved", "node_transport_error", "browser_disconnected", "protected_error", "unclassified_error", "explicit_cancel_request"} or
+                    attempt.get("transport_code") is not None and (not isinstance(attempt["transport_code"], str) or attempt["transport_code"] not in _TRANSPORT_CODES) or
+                    state == "idle" and attempt.get("attempt_id") is not None or
+                    state != "idle" and (not isinstance(attempt.get("attempt_id"), str) or not _GATE_UUID.fullmatch(attempt["attempt_id"]))):
+                raise BrowserError("protocol_error", "The connection attempt provenance is invalid.")
+            outcome, source, settled, transport_code = (attempt[key] for key in ("outcome", "terminal_source", "settled", "transport_code"))
+            protected = (next_failure or {}).get("subtype") in {"explicit_denial", "authentication_required", "consent_required", "dialog_open"}
+            consistent = ((state == "idle" and outcome == "idle" and not settled and source == "none" and transport_code is None) or
+                (state == "pending" and outcome == "pending" and not settled and source == "none" and transport_code is None) or
+                (state == "connected" and outcome == "connected" and settled and source == "connect_promise_resolved" and transport_code is None) or
+                (state == "failed" and outcome == "transport_failed" and settled and not protected and next_failure is not None and
+                    ((source == "node_transport_error" and transport_code in _TRANSPORT_CODES) or (source == "browser_disconnected" and transport_code is None))) or
+                (state in {"failed", "denied"} and outcome == "protected_stop" and settled and protected and source == "protected_error" and transport_code is None) or
+                (state == "failed" and outcome == "unknown_failed" and settled and not protected and source == "unclassified_error" and transport_code is None) or
+                (state == "cancellation_reserved" and outcome == "cancellation_reserved" and source == "explicit_cancel_request" and transport_code is None and
+                    settled == (next_cancellation["late_outcome"] != "none")))
+            previous = self._connection_attempt
+            if not consistent or previous and (previous["helper_instance"] != attempt["helper_instance"] or
+                    previous["attempt_id"] is not None and previous["attempt_id"] != attempt["attempt_id"]):
+                raise BrowserError("protocol_error", "The connection attempt outcome contradicts its lifetime or terminal evidence.")
+            next_attempt = dict(attempt)
+        (self._connection_state, self._connection_attempt_count, self._connection_failure,
+         self._connection_attempt, self._connection_cancellation) = (next_state, count, next_failure, next_attempt, next_cancellation)
+
+    def cancel_pending_connection(self, *, expected_helper_instance, expected_attempt_id, request_id):
+        """Cancel one identified pending helper; never restart or close Chrome."""
+        from .connection_cancel import cancel_pending_connection
+        with self._lock:
+            return cancel_pending_connection(self, expected_helper_instance=expected_helper_instance,
+                                             expected_attempt_id=expected_attempt_id, request_id=request_id)
 
     def _browser_request(self, method, params, *, mutation=False):
         self._start()
@@ -1181,6 +1271,10 @@ class GoogleBackend:
             error = BrowserError(code, "The exact page document identity could not be verified; obtain a fresh observation.")
             raw = result.get("diagnostics", {}) if isinstance(result, dict) else {}
             error.diagnostics = _identity_diagnostics(raw)
+            if code == "access_denied":
+                # This refusal came from the fixed helper, not the local frame
+                # enrollment check below. Preserve only bounded counts from it.
+                error.diagnostics.update(phase="document_identity", reason="helper_identity_access_denied")
             raise error
         identity = result.get("document_id")
         target_identity = result.get("target_id")
@@ -1196,9 +1290,11 @@ class GoogleBackend:
                 try:
                     frame_origin = origin(frame.get("security_origin"))
                 except (BrowserError, AttributeError):
-                    raise BrowserError("access_denied", "A frame has an unverified origin; live interaction is unavailable on this page.") from None
+                    raise _provenance_error("access_denied", "A frame has an unverified origin; live interaction is unavailable on this page.",
+                                            phase="document_identity", reason="frame_origin_unverified") from None
                 if self.web_scope != "all_http_https" and frame_origin not in self.allowed_origins:
-                    raise BrowserError("access_denied", "A frame origin is outside the reviewed enrollment scope.")
+                    raise _provenance_error("access_denied", "A frame origin is outside the reviewed enrollment scope.",
+                                            phase="document_identity", reason="frame_origin_outside_scope")
         return result
 
     def observe(self, page_id):
@@ -1435,6 +1531,8 @@ class GoogleBackend:
             self._connection_state = "idle"
             self._connection_attempt_count = 0
             self._connection_failure = None
+            self._connection_attempt = None
+            self._connection_cancellation = None
             self.epoch = uuid.uuid4().hex
             try:
                 self._start()
@@ -1483,6 +1581,9 @@ class GoogleBackend:
                 self._rpc = None
             self._connection_state = "idle"
             self._connection_attempt_count = 0
+            self._connection_failure = None
+            self._connection_attempt = None
+            self._connection_cancellation = None
             self.epoch = uuid.uuid4().hex
             try:
                 self._start()

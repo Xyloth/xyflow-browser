@@ -1,8 +1,12 @@
-# XyFlow Browser — 28-tool 0.5.0 catalog
+# XyFlow Browser — 29-tool 0.5.2 catalog
 
 Product name: **XyFlow Browser**. Author: **James Dye**. The public installer registers `xyflow-browser-public` by default to avoid replacing an existing private `xyflow-browser` registration. Tool namespace prefixes depend on the host/client registration; the tool names below remain stable.
 
 These are the custom controller's tools. Chrome and the pinned Chrome DevTools MCP backend remain upstream dependencies.
+
+### Explicit pending-connection cancellation
+
+`browser_cancel_connection(worker_id, expected_epoch, expected_helper_instance, expected_attempt_id, request_id)` cancels only the specified pending requester, after explicit user authorization. Copy the worker's epoch and full helper/attempt UUIDs from fresh `browser_pool_status`; do not use a window title or guessed PID. UUIDs use lowercase hexadecimal 8-4-4-4-12 form. The worker must have no live lease, active handler, or uncertain action. It reserves cancellation inside that exact helper, verifies owned-helper exit and final reader drain, and returns a durable canceled ticket. Repeating the identical request or reading its receipt does not terminate again. It does not close Chrome, grant consent, start replacement, prove prompt disappearance, or clear any protected stop. Cancellation remains fenced after broker restart. See [connection reuse](docs/CONNECTION-REUSE.md).
 
 
 Start with [UPDATES.md](UPDATES.md) and [CURRENT-RELEASE.json](CURRENT-RELEASE.json). `browser_status` exposes running/on-disk versions, capabilities, guide paths and `product.release.latest_verified`. For public records, `validation_scope="source_release"` means matching source/version evidence, not a verified current Chrome connection. Inspect live connection state separately. New adapters identify `adapter.version` and schema revision. An older conversation's cached catalog is not evidence that the broker lacks a feature; use supported catalog refresh or a fresh client for missing arguments.
@@ -11,6 +15,7 @@ Start with [UPDATES.md](UPDATES.md) and [CURRENT-RELEASE.json](CURRENT-RELEASE.j
 | --- | --- |
 | `browser_status` | Check connection, active leases, unresolved actions and running source identity. Does not start a new Chrome connection. |
 | `browser_pool_status` | Inspect bounded worker capacity and this actor's assignment without starting a connection. |
+| `browser_cancel_connection` | Cancel one explicitly authorized pending connection by exact worker, epoch, helper and attempt; verify helper exit while preserving Chrome and other connections. |
 | `browser_workspace` | Reuse the actor's worker, optionally create an owned task window or replace an unhealthy assignment; durable allocation receipt and bounded capacity. |
 | `browser_repair_connection` | Explicitly retire a failed owned helper after exit proof and restore observation; keep Chrome open and preserve every uncertain action. |
 | `browser_recovery_status` | Read this actor's durable recovery incidents and current shared blockers; no browser connection, replay, or new retry allowance. |
@@ -162,7 +167,7 @@ For an unexpected closure with an unknown receipt, call `browser_reconcile_close
 
 ## Rollout identity
 
-The separate [native recovery module](desktop/USAGE.md) and [recovery skill](skills/xyflow-recovery/SKILL.md) are not additional MCP browser tools and are not included in the count of 25. The module calls the supported native `sky` API, preserves terminal stops and unresolved input, and requires fresh model-inspected observations. Real owned-window acceptance does not establish protected-dialog or Chrome-consent access.
+The separate [native recovery module](desktop/USAGE.md) and [recovery skill](skills/xyflow-recovery/SKILL.md) are not additional MCP browser tools and are not included in the count of 29. The module calls the supported native `sky` API, preserves terminal stops and unresolved input, and requires fresh model-inspected observations. Real owned-window acceptance does not establish protected-dialog or Chrome-consent access.
 
 These are the updated source/API contracts. An already running broker or MCP adapter does not hot-load source changes. Check the release evidence and `browser_status` running fingerprint before claiming these capabilities are active in the shared installed connection. Source tests and isolated Chrome tests are not live signed-in-session acceptance.
 

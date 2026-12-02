@@ -23,9 +23,9 @@ METHODS = frozenset({"status", "list_pages", "open_page", "observe", "acquire", 
                      "pause", "resume", "reconnect", "receipt", "press_key", "drag",
                      "renew", "reconcile_closed", "recovery_status", "recovery_plan",
                      "feedback_report", "feedback_list", "feedback_update",
-                     "repair_connection", "pool_status", "workspace"})
+                     "repair_connection", "pool_status", "workspace", "cancel_connection"})
 MUTATIONS = frozenset({"open_page", "navigate", "click", "fill", "upload", "press_key", "drag",
-                       "repair_connection", "workspace"})
+                       "repair_connection", "workspace", "cancel_connection"})
 
 if os.name == "nt":
     import pywintypes

@@ -6,7 +6,7 @@ XyFlow grew out of a recurring problem: an AI could access the browser, encounte
 
 Created by **James Dye**, with AI-assisted implementation and review using OpenAI Codex. Built around Google's [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp); XyFlow supplies the coordination, action journal, identity checks, recovery logic, and feedback loop. It does not implement a browser engine.
 
-[Download a release](https://github.com/Xyloth/xyflow-browser/releases/latest) · [Install](docs/INSTALL.md) · [Development story](docs/DEVELOPMENT-STORY.md) · [Architecture](docs/ARCHITECTURE.md) · [Demo](docs/DEMO.md) · [28-tool reference](TOOL-CATALOG.md)
+[Download a release](https://github.com/Xyloth/xyflow-browser/releases/latest) · [Install](docs/INSTALL.md) · [Development story](docs/DEVELOPMENT-STORY.md) · [Architecture](docs/ARCHITECTURE.md) · [Demo](docs/DEMO.md) · [29-tool reference](TOOL-CATALOG.md)
 
 ![Actual isolated Chrome demo: one fixture submission, a blocked competing agent, and a suppressed duplicate request](docs/assets/reliability-demo.jpg)
 
@@ -20,17 +20,17 @@ That meant spending model usage and time on attempts that delivered no completed
 
 XyFlow addresses several parts of that failure chain: it uses a direct Chrome DevTools MCP backend, refreshes observations after page changes, distinguishes slow reads from lost connections, and provides recovery guidance instead of leaving every error to the user. It preserves a pending connection attempt instead of starting another approval attempt, and avoids unnecessary reconnections that can trigger fresh Chrome consent prompts. Action receipts and tab ownership support that persistence: they let an agent investigate what happened before trying more input.
 
-**Reported result, November 29, 2026:** James estimates that browser work previously succeeded roughly 60–70% of the time and reports 100% success in his recent use of XyFlow. This is his experience, without a measured task count or controlled comparison; it is not a published success-rate benchmark. The improvement has not been isolated to one component. Chrome consent and Windows authentication remain distinct from the recoverable connection and observation failures addressed here.
+**Reported result, November 29, 2026:** James estimated that browser work previously succeeded roughly 60–70% of the time and reported 100% success in his recent use of XyFlow. This was his experience, without a measured task count or controlled comparison; it is not a published success-rate benchmark. Subsequent December 2 failures prompted the recovery work documented below. The improvement has not been isolated to one component. Chrome consent and Windows authentication remain distinct from the recoverable connection and observation failures addressed here.
 
 Actual workflow reports drove the iterations: missing keyboard interactions, tabs that intentionally close, editors that became unreadable, delayed reads that triggered reconnects, and older clients missing new capabilities. [Read the sequence of problems, decisions, and fixes.](docs/DEVELOPMENT-STORY.md)
 
-The December 2 release extends that work to concurrent sessions: independent connection workers and explicit observation repair address a shared recovery dependency found during actual use. [Read the incident, design decisions and verification scope.](docs/CONCURRENT-RECOVERY.md)
+The December 2 recovery work addresses two separately reproduced controller defects: a circular dependency between reconnection and unresolved actions, and an approval marker that survived the end of its connection attempt. Independent workers and explicit observation repair address the first; fresh attempt-specific diagnostics address the second. Neither change grants Chrome permission or repairs a host runtime's refusal to observe a window. [Read the concurrent-session design](docs/CONCURRENT-RECOVERY.md) and [approval-lifecycle diagnosis](docs/APPROVAL-LIFECYCLE.md).
 
 ## What it does
 
 | Capability | Why it matters |
 |---|---|
-| **28 MCP tools** | Observe, navigate, click, fill, press keys, drag accessible elements, capture screenshots, inspect receipts, and coordinate recovery. |
+| **29 MCP tools** | Observe, navigate, click, fill, press keys, drag accessible elements, capture screenshots, inspect receipts, and coordinate recovery. |
 | **Independent connection workers** | A bounded pool gives agents persistent worker affinity while shared target coordination preserves tab ownership. |
 | **Fresh-document targeting** | Stable tab IDs, transport epochs, document checks, and observation tokens reject stale input. |
 | **Durable action receipts** | Reusing a request ID reads the existing outcome rather than dispatching again. Uncertain outcomes require reconciliation. |
@@ -68,7 +68,9 @@ The optional native helper requires a host-provided supported `@oai/sky` runtime
 
 ## Evidence, with its scope intact
 
-The public 0.5.0 release passed **753 Python tests with zero skips**, including disposable real-Chrome fixtures, and **43 native-wrapper fixture tests**. The new pooled-browser test verifies continued access through a separate helper, exact helper replacement, retained uncertainty and no automatic replay. The tested runtime fingerprint was unchanged throughout the full run. [Read the public validation evidence.](VALIDATION.md)
+The frozen **0.5.2 source validation** passed **884 Python tests with zero skips**, including disposable real-Chrome and subprocess lifecycle fixtures, and **43 native-wrapper fixture tests**. The runtime fingerprint was unchanged throughout the run. Coverage includes reuse of approved connections, separate tab leases, preserved uncertain actions, exact pending-attempt cancellation and restart persistence. These results establish tested source behavior; they do not certify a live signed-in browser connection. [Read the validation evidence and its scope.](VALIDATION.md)
+
+The published 0.5.0 release's 753-test Python record remains available alongside the newer source results. Downloadable release assets and GitHub workflow results have their own versioned records.
 
 Earlier private 0.4.0 records include a controlled endurance exercise with two clients, three owned-helper crashes, and 48 fixture submissions observed exactly once. Those historical results remain distinct from the new public tests. Neither establishes an uptime guarantee or universal exactly-once website behavior.
 
@@ -77,6 +79,7 @@ Preserved releases were imported into Git as **retrospective, sanitized snapshot
 ## Boundaries
 
 - Existing-profile Chrome consent can recur after connection replacement.
+- Independent workers still share the enrolled Chrome profile and browser-level consent; they do not provide independent approval or isolation from a Chrome process failure.
 - A recorded input acknowledgment does not prove that a form, payment, or other business operation completed.
 - Leases coordinate XyFlow clients; they cannot fence a person or unrelated automation changing the page.
 - The desktop wrapper cannot currently prove native-input settlement after its issuing runtime disappears.

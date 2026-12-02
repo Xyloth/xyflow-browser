@@ -195,6 +195,30 @@ class Controller:
         state = self.coordination_snapshot()
         return not (state.get("busy") or state.get("closed") or state.get("leases") or state.get("repair_pending"))
 
+    def connection_diagnostics(self):
+        """Internal non-starting connection evidence without borrowing an actor.
+
+        The pool calls this outside its registry lock. A busy controller is
+        never waited on; an available backend's status call has its own bounded
+        deadline and cannot start a helper or connection approval. Gate freshness
+        is separate from obtaining status: cached or deferred evidence cannot
+        clear a pending approval.
+        """
+        if not self._lock.acquire(blocking=False):
+            return {"busy": True, "read_only": True, "connection_observed": False}
+        try:
+            if self._closed:
+                return {"busy": False, "closed": True, "read_only": True, "connection_observed": False}
+            connection = self._connection_for_recovery()
+            self._sync_epoch()
+            self._prune()
+            return {"busy": False, "closed": False, "epoch": self._epoch,
+                    "backend_epoch": self._backend_epoch, "read_only": True,
+                    "connection_observed": bool(connection and connection.get("browser_connection") != "unknown"),
+                    "connection": connection or {"browser_connection": "unknown"}}
+        finally:
+            self._lock.release()
+
     def _public_owner_summary(self, rows):
         owners = {}
         for row in rows:
@@ -228,17 +252,35 @@ class Controller:
             health = source.get("read_recovery", {})
             state = source.get("browser_connection")
             allowed = {"connected", "owned_test", "idle", "not_started", "awaiting_authorization", "reconnect_required",
-                       "access_denied", "unknown", "not_applicable"}
+                       "access_denied", "unknown", "not_applicable", "cancellation_reserved", "canceled"}
             result = {"browser_connection": state if state in allowed else "unknown"}
-            if isinstance(gate, dict) and gate.get("state") in {"idle", "pending", "connected", "failed", "denied", "not_applicable"}:
+            if source.get("transport") in {"connected", "disconnected", "not_started"}:
+                result["transport"] = source["transport"]
+            if isinstance(gate, dict) and gate.get("state") in {"idle", "pending", "connected", "failed", "denied", "not_applicable", "cancellation_reserved", "canceled"}:
                 result["connection_gate"] = {"state": gate["state"]}
+                for key in ("fresh", "deferred_for_pending_handler"):
+                    if type(gate.get(key)) is bool:
+                        result["connection_gate"][key] = gate[key]
+                if type(gate.get("attempt_count")) is int and gate["attempt_count"] in {0, 1}:
+                    result["connection_gate"]["attempt_count"] = gate["attempt_count"]
+                attempt = self._connection_attempt_fields(gate.get("attempt"))
+                if attempt is not None:
+                    result["connection_gate"]["attempt"] = attempt
                 failure = gate.get("failure")
                 if isinstance(failure, dict) and failure.get("subtype") in {
                         "explicit_denial", "authentication_required", "consent_required", "dialog_open",
                         "connection_timeout", "endpoint_unavailable", "transport_disconnected", "connection_failed"}:
                     result["connection_gate"]["failure"] = {"subtype": failure["subtype"]}
+                    safe_failure = result["connection_gate"]["failure"]
+                    if failure.get("phase") in {"connection_attempt", "connected_transport"}:
+                        safe_failure["phase"] = failure["phase"]
+                    for key, pattern in (("event_id", r"[0-9a-f-]{36}"),
+                                         ("timestamp", r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z")):
+                        if isinstance(failure.get(key), str) and re.fullmatch(pattern, failure[key]):
+                            safe_failure[key] = failure[key]
             if isinstance(health, dict):
-                result["read_recovery"] = {key: health[key] for key in ("pending_read_count", "outstanding_request_count")
+                result["read_recovery"] = {key: health[key] for key in ("pending_read_count", "outstanding_request_count",
+                                           "active_caller_count", "unsettled_dispatch_count")
                                            if type(health.get(key)) is int and health[key] >= 0}
                 if health.get("state") in {"ready", "draining", "stalled", "fatal", "not_started"}:
                     result["read_recovery"]["state"] = health["state"]
@@ -246,12 +288,40 @@ class Controller:
                     result["read_recovery"]["late_terminal_notice_pending"] = health["late_terminal_notice_pending"]
                 if type(health.get("dead_helper_read_retirement_eligible")) is bool:
                     result["read_recovery"]["dead_helper_read_retirement_eligible"] = health["dead_helper_read_retirement_eligible"]
+                for key in ("pending_approval_possible", "owned_helper_exit_observed"):
+                    if type(health.get(key)) is bool:
+                        result["read_recovery"][key] = health[key]
                 code = str(health.get("last_late_code", "")).upper()
                 if code in _DENIED | {"CONSENT_REQUIRED", "DIALOG_OPEN", "CONNECTION_LOST"}:
                     result["read_recovery"]["last_late_code"] = code
             return result
         except Exception:
             return {"browser_connection": "unknown"}
+
+    @staticmethod
+    def _connection_attempt_fields(attempt):
+        """Retain complete typed provenance, never infer it from an error label."""
+        fields = {"helper_instance", "attempt_id", "settled", "outcome", "terminal_source", "transport_code"}
+        if not isinstance(attempt, dict) or not fields <= attempt.keys():
+            return None
+        uuid_pattern = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+        if not isinstance(attempt["helper_instance"], str) or not re.fullmatch(uuid_pattern, attempt["helper_instance"]):
+            return None
+        if attempt["attempt_id"] is not None and (not isinstance(attempt["attempt_id"], str) or
+                                                   not re.fullmatch(uuid_pattern, attempt["attempt_id"])):
+            return None
+        if type(attempt["settled"]) is not bool or attempt["outcome"] not in {
+                "idle", "pending", "connected", "transport_failed", "protected_stop", "unknown_failed", "cancellation_reserved", "canceled"}:
+            return None
+        if attempt["terminal_source"] not in {"none", "connect_promise_resolved", "node_transport_error",
+                                               "browser_disconnected", "protected_error", "unclassified_error", "explicit_cancel_request", "owned_helper_exit"}:
+            return None
+        if attempt["transport_code"] is not None and attempt["transport_code"] not in {
+                "ECONNRESET", "ECONNREFUSED", "ECONNABORTED", "EPIPE", "ETIMEDOUT", "ENOTFOUND",
+                "EHOSTUNREACH", "ENETUNREACH", "ENOENT", "ERR_SOCKET_CLOSED", "ERR_STREAM_DESTROYED",
+                "CDP_CONNECTION_CLOSED"}:
+            return None
+        return {key: attempt[key] for key in fields}
 
     def _sync_epoch(self, force=False):
         current = str(getattr(self.backend, "epoch", "unstarted"))
