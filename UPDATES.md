@@ -1,6 +1,6 @@
 # XyFlow Browser — capabilities and operating notes
 
-Public distribution: **0.4.1**, 25 MCP tools. Created by James Dye. The public setup uses its own pipe/client registration so it does not silently replace an existing private controller; see [installation](docs/INSTALL.md).
+Public distribution: **0.5.0**, 28 MCP tools. Created by James Dye. The public setup uses its own pipe/client registration so it does not silently replace an existing private controller; see [installation](docs/INSTALL.md).
 
 Start with the [tool catalog](TOOL-CATALOG.md), [validation record](VALIDATION.md), [changelog](CHANGELOG.md), and [development story](docs/DEVELOPMENT-STORY.md).
 
@@ -26,12 +26,19 @@ Source edits can make a loaded broker differ from disk. Do not pretend edited so
 | Intentionally close a tab | Declare expected closure and verify its stable target; verify business outcomes separately |
 | Inspect uncertain input | Original actor/request receipt, fresh result, and supported reconciliation |
 | Diagnose recovery | `browser_recovery_status` and advisory `browser_recovery_plan` |
+| Inspect independent workers | `browser_pool_status`; status only, no connection attempt |
+| Obtain or reuse a managed workspace | `browser_workspace`; durable request, actor affinity and bounded capacity |
+| Restore observation after connection loss | Explicit `browser_repair_connection`; preserve uncertain receipts and require helper-exit proof |
 | Track failures and improvements | `browser_report_feedback`, `browser_feedback_list`, `browser_feedback_update` |
 | Native recovery | Optional host-supported [desktop wrapper](desktop/USAGE.md) |
 
 See the catalog for all arguments, keyboard limits, request-ID patterns, and upload scope. An observed partial frame root is evidence of partial content, not proof the entire page was read.
 
 ## Recover without replaying uncertainty
+
+Version 0.5.0 separates connection availability from the outcome of a prior action. Historical unknown actions remain recorded and fence their affected targets, while an explicit connection repair can restore observation. The old `browser_reconnect` contract remains strict; use the new repair path when the current recovery plan identifies it. A zero pending-call count is not proof that a timed-out input settled.
+
+`browser_workspace` reuses this actor's assigned worker by default. Request a managed window explicitly when useful; a new window is not automatically a separate Chrome profile. The bounded worker pool coordinates target leases and outstanding actions across its workers. Capacity reclamation must prove a window is owned and idle; if it contains unowned tabs, it is preserved. A consent, authentication or enforced access stop is not grounds to spawn around the stop. See [concurrent-session recovery](docs/CONCURRENT-RECOVERY.md) for the design and its limits.
 
 Navigation can invalidate an observation after successful input. Reobserve the stable target or destination and inspect the original receipt; do not automatically repeat the click.
 

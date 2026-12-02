@@ -4,7 +4,29 @@ XyFlow distinguishes simulated backend tests, disposable real-Chrome tests,
 optional host-dependent desktop interaction, and a user's live installation.
 None is silently substituted for another.
 
-## Public release 0.4.1
+## Public release 0.5.0 — December 2, 2026
+
+The final Windows run passed **753 Python tests with zero skips**, including the
+opt-in disposable Chrome tests. The source fingerprint was identical before and
+after the run. **43 native-wrapper fixture tests passed**, with no actual desktop
+input. Both runners make zero model API calls.
+
+- [Python result](evidence/public-0.5.0-python-validation.json)
+- [Native fixture result](evidence/public-0.5.0-native-validation.json)
+- [Source release receipt](evidence/RELEASE-0.5.0-20261202.json)
+
+New actual-Chrome coverage exercises independent helpers attached to one disposable
+browser, shared stable-target fences, loss of an action acknowledgment, helper
+termination while another helper remains usable, and explicit repair without
+replaying the unknown action. Managed windows are opened at a fixture URL; closure,
+restored ownership and already-closed targets are checked against authoritative
+target inventory. These tests do not use an existing signed-in profile.
+
+Deterministic and subprocess regressions additionally cover two foreign unknown
+actions, pending late reads, late denial during helper retirement, durable repair
+tickets, shared pause races, worker/window capacity, restart migration, identity
+ownership, and read-only receipt access while a worker is busy. See the
+[design and incident record](docs/CONCURRENT-RECOVERY.md).
 
 Public source verification is recorded in `CURRENT-RELEASE.json` and its linked
 release receipt. It compares local source hashes; it is not a digital signature,
@@ -13,7 +35,10 @@ an independent security audit, or evidence that a recipient's browser is connect
 metadata reports `connection_verified: false`. Consult live `browser_connection`
 separately after authorized enrollment.
 
-The release includes these sanitized evidence files:
+## Previous public release 0.4.1
+
+The November 29 release passed 645 Python tests and 43 native fixtures. Its
+original evidence remains unchanged:
 
 - `evidence/public-python-validation.json`: the full final Python run, including opt-in isolated browser tests.
 - `evidence/public-native-validation.json`: deterministic tests of the native wrapper with a fixture runtime; no actual desktop input.

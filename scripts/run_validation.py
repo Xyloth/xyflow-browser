@@ -16,6 +16,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from browser_workstation.build_info import source_identity
 
 
 class CountedResult(unittest.TextTestResult):
@@ -38,11 +39,13 @@ def main():
         parser.error('Report must be inside this checkout\'s test-results directory')
     (ROOT / 'state').mkdir(exist_ok=True)
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    for name in ('WORKSTATION_OWNED_AUDIT', 'WORKSTATION_OWNED_EDITOR'):
+    for name in ('WORKSTATION_OWNED_AUDIT', 'WORKSTATION_OWNED_EDITOR', 'XYFLOW_AVAILABILITY_OWNED'):
         os.environ[name] = '1' if args.owned_chrome else '0'
     started = time.monotonic()
+    startup_source = source_identity(ROOT)
     suite = unittest.defaultTestLoader.discover(str(ROOT / 'tests'), pattern='test_*.py')
     result = unittest.TextTestRunner(verbosity=2, resultclass=CountedResult).run(suite)
+    final_source = source_identity(ROOT)
     report = {
         'schema_version': 1,
         'kind': 'python_unittest_validation',
@@ -59,14 +62,17 @@ def main():
         'skipped': len(result.skipped),
         'expected_failures': len(result.expectedFailures),
         'unexpected_successes': len(result.unexpectedSuccesses),
-        'successful': result.wasSuccessful(),
+        'source_sha256_at_start': startup_source,
+        'source_sha256_at_end': final_source,
+        'source_unchanged': startup_source == final_source,
+        'successful': result.wasSuccessful() and startup_source == final_source,
         'duration_seconds': round(time.monotonic() - started, 3),
     }
     # Deliberately omit machine paths, process IDs, exception text, page data,
     # request contents and journal entries from the public result artifact.
     report_path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(report))
-    return 0 if result.wasSuccessful() else 1
+    return 0 if report['successful'] else 1
 
 
 if __name__ == '__main__':

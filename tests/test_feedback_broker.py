@@ -26,7 +26,7 @@ class FeedbackBrokerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_new_catalog_feedback_recovery_and_automatic_report_through_actual_broker(self):
         tools = await self.server.list_tools()
-        self.assertEqual(len(tools), 25)
+        self.assertEqual(len(tools), 28)
         self.assertEqual(self.status["browser_connection"]["transport"], "not_started")
         self.assertEqual(self.status["feedback"]["state"], "available")
         params = {"report_id": "owned-idea-1", "kind": "idea", "component": "workflow",
@@ -53,7 +53,7 @@ class FeedbackBrokerTests(unittest.IsolatedAsyncioTestCase):
         plan = await self.call("browser_recovery_plan", {})
         self.assertTrue(plan["ok"])
         status = await self.call("browser_status", {})
-        self.assertEqual(status["product"]["tool_count"], 25)
+        self.assertEqual(status["product"]["tool_count"], 28)
         self.assertEqual(status["browser_connection"]["transport"], "not_started")
         self.assertEqual(status["browser_connection"]["connection_gate"]["attempt_count"], 0)
         self.assertEqual(status["model_calls"], 0)

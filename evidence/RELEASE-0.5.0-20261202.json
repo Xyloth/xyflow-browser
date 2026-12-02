@@ -1,0 +1,39 @@
+{
+  "product": "XyFlow Browser",
+  "version": "0.5.0",
+  "status": "source_release_verified",
+  "production_source_sha256": "a1091ddcd4f1974220bb7d924c946b69c7f3b1c8c1faba8dd5d20759abf62eb9",
+  "validated_at_utc": "2026-12-02T15:17:49.426004+00:00",
+  "tools": 28,
+  "validation_scope": "public_source_release",
+  "python_tests": {
+    "run": 753,
+    "passed": 753,
+    "skipped": 0
+  },
+  "native_fixture_tests": {
+    "run": 43,
+    "passed": 43,
+    "skipped": 0
+  },
+  "user_profile_used": false,
+  "model_api_calls": 0,
+  "source_unchanged_during_validation": true,
+  "evidence": [
+    "evidence/public-0.5.0-python-validation.json",
+    "evidence/public-0.5.0-native-validation.json"
+  ],
+  "new_owned_chrome_coverage": [
+    "Independent helpers share stable target identity",
+    "Helper replacement retains Chrome process and unknown actions",
+    "Managed-window creation and complete-target ownership checks",
+    "Already-closed managed target retirement without foreign-window input"
+  ],
+  "independent_ci": "See the Windows validation workflow for this commit; local evidence does not assert a CI outcome.",
+  "limitations": [
+    "Source verification does not establish a live enrolled connection.",
+    "Ordinary new tabs retain upstream window placement behavior.",
+    "Chrome consent and protected authentication remain separate.",
+    "Shared Chrome or OS failure can affect all workers."
+  ]
+}

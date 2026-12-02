@@ -88,8 +88,8 @@ def create_server(client=None) -> FastMCP:
     def browser_status() -> dict:
         """Read running/latest release, capability notes, connection and recovery status without connecting Chrome."""
         return {**connection.call("status", {}),
-                "adapter": {"version": __version__, "catalog_revision": "0.4",
-                            "tool_count": 25, "notes_path": NOTES_PATH,
+                "adapter": {"version": __version__, "catalog_revision": "0.5",
+                            "tool_count": 28, "notes_path": NOTES_PATH,
                             "existing_chat_catalog_refreshed": "not_proven_by_status"}}
 
     @server.tool(annotations=read)
@@ -107,6 +107,35 @@ def create_server(client=None) -> FastMCP:
         if incident_id is not None: params["incident_id"] = incident_id
         if page_id is not None: params["page_id"] = page_id
         return connection.call("recovery_plan", params)
+
+    @server.tool(annotations=read)
+    def browser_pool_status() -> dict:
+        """Inspect worker allocation, capacity and failure isolation without connecting Chrome. Worker health is separate from Chrome process health; existing-profile workers share sign-in and browser-level consent."""
+        return connection.call("pool_status", {})
+
+    @server.tool(annotations=web_write)
+    def browser_workspace(request_id: RequestId,
+                          new_window: Annotated[bool, Field(strict=True)] = False,
+                          replace_unhealthy: Annotated[bool, Field(strict=True)] = False,
+                          resume_worker: ShortId | None = None,
+                          url: URL | None = None) -> dict:
+        """Reuse this actor's worker; optionally allocate a managed window at an explicit HTTP(S) url or replace an unhealthy worker. At capacity, verified idle owned windows may be closed. resume_worker returns to a worker in this actor's history for receipt reconciliation; it cannot be combined with new_window/replacement. Never used to evade pending consent, authentication or denial. Unknown prior actions retain their original owner and receipt; no input is replayed. Preserve request_id after an uncertain response."""
+        if resume_worker is not None and (new_window or replace_unhealthy):
+            raise ValueError("resume_worker cannot be combined with new_window or replace_unhealthy")
+        if new_window != (url is not None):
+            raise ValueError("new_window requires an explicit authorized HTTP(S) url; url requires new_window")
+        params = {"request_id": request_id, "new_window": new_window,
+                  "replace_unhealthy": replace_unhealthy}
+        if resume_worker is not None:
+            params["resume_worker"] = resume_worker
+        if url is not None:
+            params["url"] = url
+        return connection.call("workspace", params)
+
+    @server.tool(annotations=control)
+    def browser_repair_connection(expected_epoch: ShortId, request_id: RequestId) -> dict:
+        """Restore observation after a failed connection while retaining uncertain action records. Requires verified retirement of the exact owned helper and no conflicting live leases, pending handlers or consent/access stop. Does not close Chrome or declare old actions complete. Reuse request_id to inspect the repair receipt after uncertainty."""
+        return connection.call("repair_connection", {"expected_epoch": expected_epoch, "request_id": request_id})
 
     @server.tool(annotations=control)
     def browser_report_feedback(report_id: RequestId,

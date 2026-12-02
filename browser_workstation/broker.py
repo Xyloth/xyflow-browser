@@ -9,8 +9,7 @@ import sqlite3
 from pathlib import Path
 
 from . import __version__
-from .backend import GoogleBackend
-from .core import Controller
+from .pool import PoolSupervisor
 from .ipc import PipeServer
 from .build_info import source_identity, build_status, release_status
 from .feedback import FeedbackService
@@ -43,8 +42,7 @@ def main():
     args = parser.parse_args()
     config = load_config(args.config)
     startup_identity = source_identity(ROOT)
-    backend = GoogleBackend(config)
-    controller = Controller(backend, config['state_dir'])
+    controller = PoolSupervisor(config)
     try:
         feedback = FeedbackService(config['state_dir'],
             desktop_incidents=ROOT/'state'/'desktop-recovery'/'incidents.jsonl',
@@ -74,12 +72,11 @@ def main():
                 'notes_path': str(ROOT/'IMPROVEMENTS.md'), 'automatic_fixes': False,
                 'model_calls': 0}
             result['client_id'] = client_id
-            if hasattr(backend,'connection_status'):
-                result['browser_connection'] = backend.connection_status()
         return result
     server = PipeServer(handler, pipe_name=args.pipe,
                         identity_path=Path(config['state_dir'])/'pipe-identities.sqlite',
                         recovery_handler=controller.recover_client)
+    controller.set_owner_liveness(server.owner_liveness)
     def stop(*_): stopped.set()
     for name in ('SIGINT', 'SIGTERM'):
         if hasattr(signal, name): signal.signal(getattr(signal, name), stop)

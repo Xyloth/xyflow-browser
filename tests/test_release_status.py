@@ -44,7 +44,7 @@ class ReleaseStatusTests(unittest.TestCase):
         self.assertTrue(status['release']['latest_verified'])
         self.assertEqual(status['running_version'], '0.3.1')
         self.assertEqual(status['on_disk_version'], '0.3.1')
-        self.assertEqual(status['tool_count'], 25)
+        self.assertEqual(status['tool_count'], 28)
         self.assertEqual(set(status['tool_names']), {('browser_report_feedback' if method == 'feedback_report' else 'browser_'+method) for method in METHODS})
         self.assertIn('observed_uid_targets', status['capability_ids'])
         self.assertIn('state_snapshot_v2', status['capability_ids'])
@@ -187,7 +187,7 @@ class OwnedLegacyStatusTests(unittest.TestCase):
         fixture.launch()
         status = fixture.connect_status()  # Legacy wire request: status with {}.
         self.assertEqual(status['product']['running_version'],__version__)
-        self.assertEqual(status['product']['tool_count'],25)
+        self.assertEqual(status['product']['tool_count'],28)
         self.assertTrue(Path(status['product']['notes_path']).is_absolute())
         self.assertEqual(status['browser_connection']['transport'],'not_started')
         self.assertEqual(status['browser_connection']['connection_gate']['attempt_count'],0)

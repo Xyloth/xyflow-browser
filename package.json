@@ -1,7 +1,9 @@
 {
   "name": "xyflow-browser-control-backend",
   "private": true,
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Pinned upstream browser backend for the local Browser Control Workstation",
-  "dependencies": { "chrome-devtools-mcp": "1.13.0" }
+  "dependencies": {
+    "chrome-devtools-mcp": "1.13.0"
+  }
 }

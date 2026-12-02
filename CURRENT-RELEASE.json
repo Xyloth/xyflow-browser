@@ -1,5 +1,5 @@
 {
-  "version": "0.4.1",
-  "production_source_sha256": "54b1b2606c6b28158bd5eeb864f4ee55de2fb190cd9ff9fe0023ec8ce84b2e0c",
-  "release_evidence": "evidence/RELEASE-0.4.1-20261129.json"
+  "version": "0.5.0",
+  "production_source_sha256": "a1091ddcd4f1974220bb7d924c946b69c7f3b1c8c1faba8dd5d20759abf62eb9",
+  "release_evidence": "evidence/RELEASE-0.5.0-20261202.json"
 }

@@ -1,4 +1,4 @@
-# XyFlow Browser — 25-tool 0.4.1 catalog
+# XyFlow Browser — 28-tool 0.5.0 catalog
 
 Product name: **XyFlow Browser**. Author: **James Dye**. The public installer registers `xyflow-browser-public` by default to avoid replacing an existing private `xyflow-browser` registration. Tool namespace prefixes depend on the host/client registration; the tool names below remain stable.
 
@@ -10,6 +10,9 @@ Start with [UPDATES.md](UPDATES.md) and [CURRENT-RELEASE.json](CURRENT-RELEASE.j
 | Tool | Purpose |
 | --- | --- |
 | `browser_status` | Check connection, active leases, unresolved actions and running source identity. Does not start a new Chrome connection. |
+| `browser_pool_status` | Inspect bounded worker capacity and this actor's assignment without starting a connection. |
+| `browser_workspace` | Reuse the actor's worker, optionally create an owned task window or replace an unhealthy assignment; durable allocation receipt and bounded capacity. |
+| `browser_repair_connection` | Explicitly retire a failed owned helper after exit proof and restore observation; keep Chrome open and preserve every uncertain action. |
 | `browser_recovery_status` | Read this actor's durable recovery incidents and current shared blockers; no browser connection, replay, or new retry allowance. |
 | `browser_recovery_plan` | Produce an advisory next step from an incident and current fences/budget; never executes it. |
 | `browser_report_feedback` | Record a sanitized failure, limitation, recovery or idea in the shared local backlog. No browser/OS changes. |
@@ -45,6 +48,14 @@ Optional client operating instructions are supplied as a template in `DEFAULT-BR
 - `target_id` in closed-target reconciliation is the original stable 64-character lowercase hexadecimal identity, never a recycled numeric page ID.
 
 ## Recovery inspection tools
+
+### Availability tools added in 0.5.0
+
+- `browser_pool_status()` takes no arguments. It is read-only and non-starting.
+- `browser_workspace(request_id, new_window=false, replace_unhealthy=false, resume_worker?, url?)` requires an ordinary 1–128-character request ID and strict Boolean flags. `new_window=true` requires an explicit authorized HTTP(S) `url`; supplying a URL without requesting a window is rejected. Reusing the request ID returns its recorded allocation outcome rather than opening another window. Assignment is associated with the verified actor, not a display name or guessed conversation ID. `resume_worker` returns to a worker already associated with this actor so it can observe and reconcile an older receipt; it cannot be combined with allocation/replacement flags or adopt another actor's identity.
+- `browser_repair_connection(expected_epoch, request_id)` requires this worker's freshly observed epoch and a unique ordinary request ID. The durable repair ticket retains the original request owners and outcomes. The controller requires verified exit of its exact helper before replacement; process absence inferred from a timeout is insufficient. Chrome itself stays open. If connection consent is required afterward, the tool reports that state.
+
+These tools do not assert that a website transaction completed. Relist stable targets and obtain fresh observations after repair. Inspect the original actor's receipt and appropriate destination evidence before deciding whether an uncertain action succeeded. Window capacity is bounded; refusal to evict an active or unowned window is explicit rather than an unbounded launch loop.
 
 `browser_recovery_status(page_id?, limit=20)` accepts an optional nonnegative integer page ID and `limit` from 1–50. It reads the caller's durable incidents and shared coordination state. A current numeric ID is not a stable target identity across reconnects.
 

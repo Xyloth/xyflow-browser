@@ -170,6 +170,11 @@ class StdioRPC:
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
         self._pending = {}
+        # Timed-out non-read callers no longer own a waiter, but their helper
+        # handlers can still be running. Keep bounded dispatch evidence until
+        # an ID-bound reply or exact owned-helper exit; zero pending != settled.
+        self._unsettled = {}
+        self._active_callers = 0
         self._serial = 0
         self._helper_instance = uuid.uuid4().hex
         self._retiring = False
@@ -183,6 +188,8 @@ class StdioRPC:
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         self.process = process_factory(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.DEVNULL, env=env, cwd=cwd, creationflags=flags)
+        self._owned_process = self.process
+        self._owned_pid = self.process.pid
         self._reader = threading.Thread(target=self._read, daemon=True, name="browser-mcp-reader")
         self._reader.start()
 
@@ -254,6 +261,15 @@ class StdioRPC:
             if self._failure_code is None:
                 self._failure_code = code
 
+    def _dead_read_retirement_eligible_locked(self):
+        return bool(self._pending) and (self.process is self._owned_process and
+            self.process.pid == self._owned_pid and self.process.poll() is not None and
+            not self._retiring and self._active_callers == 0 and
+            self._late_terminal_notice in {None, "connection_lost"} and
+            all(p["kind"] in {"read", "status"} and p["timed_out"] and not p["delivered"]
+                for p in self._pending.values()) and
+            not any(p.get("approval_possible") for p in [*self._pending.values(), *self._unsettled.values()]))
+
     def health(self):
         """Pure local state; never writes, starts a helper, or initiates consent."""
         with self._lock:
@@ -263,6 +279,11 @@ class StdioRPC:
             fatal = self.closed or self.tainted or self.process.poll() is not None
             return {"state": "fatal" if fatal else ("stalled" if oldest >= self.read_grace else "draining") if reads else "ready",
                     "pending_read_count": len(reads), "outstanding_request_count": len(self._pending),
+                    "active_caller_count": self._active_callers,
+                    "unsettled_dispatch_count": len(self._unsettled),
+                    "owned_helper_exit_observed": self.process is self._owned_process and self.process.pid == self._owned_pid and self.process.poll() is not None,
+                    "dead_helper_read_retirement_eligible": self._dead_read_retirement_eligible_locked(),
+                    "pending_approval_possible": any(p.get("approval_possible") for p in [*self._pending.values(), *self._unsettled.values()]),
                     "oldest_pending_ms": round(oldest * 1000), "late_responses_drained": self._late_responses_drained,
                     "failure_code": self._failure_code,
                     "last_late_code": self._last_late_code,
@@ -270,6 +291,75 @@ class StdioRPC:
                     "read_token": self._read_token_locked(),
                     "automatic_reconnect_allowed": False,
                     **self._retirement_locked(now)}
+
+    def retire_failed_connection(self):
+        """Retire an exact helper, never Chrome, preserving historical unknowns.
+
+        This does not cancel a web effect or settle a caller's receipt. The
+        exit proof only establishes that the old helper cannot dispatch more
+        input; the replacement is for fresh observation and reconciliation.
+        The backend separately proves a current failed gate/transport.
+        """
+        with self._lock:
+            if self.process is not self._owned_process or self.process.pid != self._owned_pid:
+                raise self._error("helper_identity_changed", "Owned helper identity changed; no process was stopped.", phase="connection_repair")
+            if self._retiring:
+                raise self._error("helper_retirement_changed", "This helper already entered retirement; its proof cannot be reused.", phase="connection_repair")
+            if self._late_terminal_notice not in {None, "connection_lost"}:
+                raise self._error(self._late_terminal_notice, "A late authentication, consent, dialog or access stop prohibits replacement.", phase="connection_repair")
+            entries = [*self._pending.values(), *self._unsettled.values()]
+            if self._active_callers or any(not p["timed_out"] for p in self._pending.values()):
+                raise self._error("read_pending", "An active caller still owns the helper; no replacement occurred.", phase="connection_repair")
+            if any(p.get("approval_possible") for p in entries):
+                raise self._error("consent_required", "An unsettled connection approval may still be pending; no replacement occurred.", phase="connection_repair")
+            if self._pending and not self._dead_read_retirement_eligible_locked():
+                raise self._error("read_pending", "Pending reads require the separate proven stalled-read retirement path.", phase="connection_repair")
+            historical = len(self._unsettled)
+            retired_reads = sum(p["kind"] in {"read", "status"} for p in self._pending.values())
+            self._retiring = True
+            self.closed = True
+            try:
+                if self.process.poll() is None:
+                    self.process.terminate()
+                    try:
+                        self.process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
+                        self.process.wait(timeout=3)
+                exit_code = self.process.poll()
+            except (OSError, subprocess.TimeoutExpired):
+                exit_code = self.process.poll()
+            if exit_code is None:
+                self._failure_code = "helper_retirement_unconfirmed"
+                self.tainted = True
+                error = self._error(self._failure_code, "Exact owned helper exit was not verified; no replacement may start.", phase="connection_repair")
+                error.diagnostics["owned_helper_exit_verified"] = False
+                raise error
+            self._failure_code = "retired_failed_connection"
+        proof = {"owned_helper_exit_verified": True, "retired_helper_instance": self._helper_instance,
+                "helper_exit_code": exit_code, "historical_unsettled_request_count": historical,
+                "retired_pending_read_count": retired_reads,
+                "input_replayed": False, "browser_close_requested": False,
+                "historical_actions_settled": False}
+        self._finish_retirement(proof)
+        return proof
+
+    def _finish_retirement(self, proof):
+        # Exit is necessary but not enough: the reader may already hold a final
+        # denial frame while waiting for the retirement lock. Drain it before
+        # approving replacement, and never close stdout beneath a live reader.
+        self._reader.join(timeout=3)
+        with self._lock:
+            code = "helper_drain_unconfirmed" if self._reader.is_alive() else self._late_terminal_notice
+            if code not in {None, "connection_lost"}:
+                error = self._error(code, "The owned helper exited, but its final response drain requires attention; no replacement was started.", phase="helper_final_drain")
+                error.diagnostics.update(proof)
+                raise error
+        for pipe in (self.process.stdin, self.process.stdout):
+            try:
+                pipe.close()
+            except (OSError, ValueError):
+                pass
 
     def retire_stalled_reads(self, expected_token):
         """Explicitly retire only this owned helper after exact read-set checks.
@@ -316,15 +406,11 @@ class StdioRPC:
             self._failure_code = "retired_stalled_reads"
         # The reader can now finish its finally block; no process termination
         # request is sent to the browser or to any unrelated process.
-        self._reader.join(timeout=1)
-        for pipe in (self.process.stdin, self.process.stdout):
-            try:
-                pipe.close()
-            except (OSError, ValueError):
-                pass
-        return {"retired_stalled_read": True, "owned_helper_exit_verified": True,
+        proof = {"retired_stalled_read": True, "owned_helper_exit_verified": True,
                 "previous_read_token": previous_read_token, "retired_read_count": count,
                 "input_replayed": False, "browser_close_requested": False}
+        self._finish_retirement(proof)
+        return proof
 
     def assert_available(self, *, status=False):
         """Fence dispatch without touching the wire. One operation + one status maximum."""
@@ -383,6 +469,20 @@ class StdioRPC:
                     break
                 with self._lock:
                     pending = self._pending.get(payload["id"])
+                    historical = self._unsettled.pop(payload["id"], None)
+                    if pending is None and historical is not None:
+                        # Preserve late denials even after a non-read caller's
+                        # deadline made the transport fatal. Never store text.
+                        code = "completed_dispatch_discarded"
+                        if "error" in payload:
+                            code = classify_failure(json.dumps(payload["error"]), False).code
+                        elif isinstance(payload.get("result"), dict) and payload["result"].get("isError"):
+                            code = classify_failure(json.dumps(payload["result"].get("content", [])), False).code
+                        self._last_late_code = code
+                        if code in {"access_denied", "authentication_required", "consent_required", "dialog_open", "connection_lost"}:
+                            self._late_terminal_notice = code
+                        self._late_responses_drained += 1
+                        continue
                     if not pending or pending["delivered"]:
                         self._fatal("protocol_error")
                         break
@@ -390,6 +490,7 @@ class StdioRPC:
                         # Consume exactly the late reply for this request ID.
                         # No payload, screenshot, page text or error is retained.
                         self._pending.pop(payload["id"])
+                        pending["delivered"] = True
                         self._late_responses_drained += 1
                         self._last_late_code = "completed_read_discarded"
                         if "error" in payload:
@@ -471,10 +572,14 @@ class StdioRPC:
             self._serial += 1
             request_id = self._serial
             pending = {"waiter": waiter, "kind": kind, "timed_out": False,
-                       "delivered": False, "started": time.monotonic()}
+                       "delivered": False, "started": time.monotonic(),
+                       "approval_possible": method == "workstation/connection_status" and params.get("start") is True}
             self._pending[request_id] = pending
+            self._active_callers += 1
         sent = False
+        send_attempted = False
         try:
+            send_attempted = True
             self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
             sent = True
             try:
@@ -491,6 +596,7 @@ class StdioRPC:
                             raise self._error("read_timeout", "The read deadline expired. Its original request is draining on the existing connection; no input was replayed.",
                                               phase="read_wait", pending=True) from None
                         self._fatal("transport_timeout")
+                        pending["timed_out"] = True
                         raise self._error("transport_timeout", "The operation response deadline expired; its outcome requires reconciliation before an explicit reconnect.",
                                           ambiguous=mutation, phase="response_wait") from None
             if reply is _EOF:
@@ -509,8 +615,12 @@ class StdioRPC:
             raise
         finally:
             with self._lock:
-                if not pending["timed_out"]:
+                self._active_callers -= 1
+                if not pending["timed_out"] or kind is None:
                     self._pending.pop(request_id, None)
+                    if send_attempted and not pending["delivered"]:
+                        self._unsettled[request_id] = {"kind": kind, "timed_out": True,
+                            "approval_possible": pending["approval_possible"]}
 
     def close(self):
         self.closed = True
@@ -665,6 +775,8 @@ class GoogleBackend:
         self._lock = threading.RLock()
         self._connection_state = "idle"
         self._connection_attempt_count = 0
+        self._connection_failure = None
+        self._managed_windows = {}
 
     def _read_enrollment(self):
         try:
@@ -711,7 +823,7 @@ class GoogleBackend:
         gate_deferred = isinstance(local_health, dict) and (
             local_health.get("state") in {"draining", "stalled"} or
             type(local_health.get("outstanding_request_count")) is int and local_health["outstanding_request_count"] > 0)
-        if self.mode == "enrolled" and connected and self._connection_state != "reconnect_required" and not gate_deferred:
+        if self.mode == "enrolled" and connected and not gate_deferred:
             try:
                 gate = self._rpc.request("workstation/connection_status", {"start": False},
                                          timeout=min(self.timeout, 2), preserve_connection_on_timeout=True)
@@ -730,7 +842,8 @@ class GoogleBackend:
                 "browser_connection": browser_state,
                 "connection_gate": {"state": {"awaiting_authorization": "pending", "reconnect_required": "failed"}.get(browser_state, browser_state),
                                     "attempt_count": self._connection_attempt_count, "fresh": gate_fresh,
-                                    "deferred_for_pending_handler": gate_deferred},
+                                    "deferred_for_pending_handler": gate_deferred,
+                                    **({"failure": self._connection_failure} if self._connection_failure else {})},
                 "read_recovery": self._rpc.health() if self._rpc is not None and hasattr(self._rpc, "health") else
                     {"state": "not_started", "pending_read_count": 0, "automatic_reconnect_allowed": False},
                 "enrollment": enrollment}
@@ -881,6 +994,18 @@ class GoogleBackend:
             raise BrowserError("protocol_error", "The connection gate returned an invalid state; no additional connection attempt was started.")
         self._connection_state = {"pending": "awaiting_authorization", "failed": "reconnect_required", "denied": "access_denied"}.get(state, state)
         self._connection_attempt_count = count
+        failure = result.get("failure")
+        if failure is not None:
+            if (not isinstance(failure, dict) or set(failure) != {"subtype", "phase", "timestamp", "event_id"} or
+                    failure.get("subtype") not in {"explicit_denial", "authentication_required", "consent_required", "dialog_open", "connection_timeout", "endpoint_unavailable", "transport_disconnected", "connection_failed"} or
+                    failure.get("phase") not in {"connection_attempt", "connected_transport"} or
+                    not isinstance(failure.get("timestamp"), str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", failure["timestamp"]) or
+                    not isinstance(failure.get("event_id"), str) or not re.fullmatch(r"[0-9a-f-]{36}", failure["event_id"]) or
+                    state not in {"failed", "denied"}):
+                raise BrowserError("protocol_error", "The connection failure metadata is invalid.")
+            self._connection_failure = dict(failure)
+        elif state in {"idle", "connected", "pending"}:
+            self._connection_failure = None
 
     def _browser_request(self, method, params, *, mutation=False):
         self._start()
@@ -976,6 +1101,62 @@ class GoogleBackend:
             raise BrowserError("page_missing", "The selected page is no longer available.")
         self._check_url(matches[0]["url"])
         return matches[0]
+
+    def new_window(self, url="about:blank"):
+        """Create a signed-in-profile window; ownership is exact target based."""
+        with self._lock:
+            if url != "about:blank":
+                self._check_url(url)
+            result = self._browser_request("workstation/new_managed_window", {}, mutation=True)
+            if (not isinstance(result, dict) or result.get("ok") is not True or result.get("owned_created") is not True or
+                    type(result.get("page_id")) is not int or result.get("id") != result["page_id"] or
+                    type(result.get("window_id")) is not int or result["window_id"] < 0 or
+                    not isinstance(result.get("target_id"), str) or not re.fullmatch(r"[0-9a-f]{64}", result["target_id"]) or
+                    result.get("url") != "about:blank"):
+                raise BrowserError("protocol_error", "The managed window creation was not verified; do not repeat automatically.", ambiguous=True)
+            self._managed_windows[result["window_id"]] = {result["target_id"]}
+            if url != "about:blank":
+                self._tool("navigate_page", {"pageId": result["page_id"], "url": url,
+                    "type": "url", "timeout": int(self.timeout * 800)}, mutation=True)
+                result["url"] = self._page(result["page_id"])["url"]
+            return result
+
+    def restore_managed_ownership(self, window_id, target_ids):
+        """Internal pool hook for its durable *verified creation* records.
+
+        This never observes or controls Chrome. Do not expose it as a client
+        action or populate it from uncertain receipts. Stable target hashes
+        remain necessary at closure: a recycled window number grants nothing.
+        """
+        with self._lock:
+            if (type(window_id) is not int or window_id < 0 or not isinstance(target_ids, list) or
+                    not 1 <= len(target_ids) <= 100 or
+                    any(not isinstance(t, str) or not re.fullmatch(r"[0-9a-f]{64}", t) for t in target_ids) or
+                    len(set(target_ids)) != len(target_ids)):
+                raise BrowserError("invalid_argument", "The persisted managed-window creation record is invalid.")
+            previous = self._managed_windows.get(window_id)
+            if previous is not None and previous != set(target_ids):
+                raise BrowserError("managed_window_changed", "The restored creation record conflicts with this backend's existing ownership.")
+            self._managed_windows[window_id] = set(target_ids)
+            return {"ok": True, "window_id": window_id, "browser_control_performed": False}
+
+    def close_managed_window(self, window_id, expected_target_ids):
+        with self._lock:
+            if type(window_id) is not int or not isinstance(expected_target_ids, list) or not expected_target_ids or len(expected_target_ids) > 100 or any(
+                    not isinstance(t, str) or not re.fullmatch(r"[0-9a-f]{64}", t) for t in expected_target_ids):
+                raise BrowserError("invalid_argument", "A managed window and its exact owned target set are required.")
+            if (len(set(expected_target_ids)) != len(expected_target_ids) or
+                    self._managed_windows.get(window_id) != set(expected_target_ids)):
+                raise BrowserError("managed_window_not_owned", "This backend did not create that exact target set; no tab was closed.")
+            result = self._browser_request("workstation/close_managed_window", {
+                "windowId": window_id, "expectedTargetIds": expected_target_ids}, mutation=True)
+            if isinstance(result, dict) and result.get("ok") is False and result.get("error") == "managed_window_changed" and result.get("input_started") is False:
+                raise BrowserError("managed_window_changed", "The window target set changed; every tab was preserved.")
+            if (not isinstance(result, dict) or result.get("ok") is not True or result.get("browser_preserved") is not True or
+                    result.get("window_id") != window_id or set(result.get("closed_target_ids", [])) != set(expected_target_ids)):
+                raise BrowserError("protocol_error", "Managed target closure was not verified; do not repeat automatically.", ambiguous=True)
+            self._managed_windows.pop(window_id, None)
+            return result
 
     def new_page(self, url):
         with self._lock:
@@ -1205,6 +1386,66 @@ class GoogleBackend:
                     "input_dispatched": True, "input_acknowledged": True,
                     "verification": "backend_acknowledged; application outcome requires observation"}
 
+    def repair_connection(self, *, expected_backend_epoch):
+        """Explicit observation recovery; historical actions remain unknown."""
+        with self._lock:
+            if expected_backend_epoch != self.epoch:
+                raise BrowserError("session_changed", "The backend lifetime changed; inspect current status before repairing.")
+            if self._rpc is None:
+                raise BrowserError("connection_repair_not_needed", "There is no old helper to retire; an ordinary authorized read may start the initial connection.")
+            if self.mode == "test" and self._browser is not None and self._browser.poll() is not None:
+                raise BrowserError("backend_unavailable", "The owned test browser has exited; helper repair cannot preserve or restart it.")
+            if self.mode == "enrolled":
+                _, digest = self._read_enrollment()
+                if digest != self._enrollment_digest:
+                    raise BrowserError("not_enrolled", "Enrollment changed; no helper was replaced.")
+            rpc = self._rpc
+            health = rpc.health()
+            exited_read_history = health.get("dead_helper_read_retirement_eligible") is True
+            if health.get("active_caller_count") or health.get("outstanding_request_count") and not exited_read_history:
+                raise BrowserError("read_pending", "A helper handler still has an active caller or pending read; no replacement occurred.")
+            # Refresh the gate even when a previous browser operation marked
+            # it failed. Status cannot start an approval or connect a browser.
+            fatal = rpc.closed or rpc.tainted or rpc.process.poll() is not None
+            if self.mode == "enrolled" and not fatal:
+                self._record_connection_gate(rpc.request("workstation/connection_status", {"start": False},
+                    timeout=min(self.timeout, 2), preserve_connection_on_timeout=True))
+            subtype = (self._connection_failure or {}).get("subtype")
+            if self._connection_state == "access_denied" or subtype == "explicit_denial":
+                raise BrowserError("access_denied", "The connection was explicitly denied; repair cannot replace it.")
+            if self._connection_state == "awaiting_authorization" or subtype == "consent_required":
+                raise BrowserError("consent_required", "An existing approval requires resolution; no new connection was attempted.")
+            if subtype in {"authentication_required", "dialog_open"}:
+                raise BrowserError(subtype, "Resolve the observed stop through its supported path before connection replacement.")
+            if not fatal and self._connection_state != "reconnect_required":
+                raise BrowserError("connection_repair_not_needed", "The current connection is not failed; it was preserved.")
+            old_epoch = self.epoch
+            try:
+                proof = rpc.retire_failed_connection()
+            except BrowserError as error:
+                if getattr(error, "diagnostics", {}).get("owned_helper_exit_verified") is True:
+                    self.epoch = uuid.uuid4().hex
+                    self._connection_state = {"access_denied": "access_denied", "consent_required": "awaiting_authorization"}.get(error.code, "reconnect_required")
+                    error.diagnostics.update({"previous_epoch": old_epoch, "epoch": self.epoch,
+                        "browser_preserved": True, "replacement_started": False})
+                raise
+            if proof.get("owned_helper_exit_verified") is not True or rpc.process.poll() is None:
+                raise BrowserError("helper_retirement_unconfirmed", "Exact helper exit was not proven; no replacement started.")
+            self._rpc = None
+            self._connection_state = "idle"
+            self._connection_attempt_count = 0
+            self._connection_failure = None
+            self.epoch = uuid.uuid4().hex
+            try:
+                self._start()
+            except BrowserError as error:
+                error.diagnostics = {**getattr(error, "diagnostics", {}), **proof,
+                    "phase": "helper_replacement", "previous_epoch": old_epoch, "epoch": self.epoch,
+                    "browser_preserved": True}
+                raise
+            return {"ok": True, **proof, "previous_epoch": old_epoch, "epoch": self.epoch,
+                    "browser_preserved": True, "replacement_for_observation": True}
+
     def reconnect(self, *, retire_stalled_read=False, expected_read_token=None):
         with self._lock:
             if type(retire_stalled_read) is not bool or (expected_read_token is not None and not retire_stalled_read):
@@ -1218,7 +1459,14 @@ class GoogleBackend:
                     raise BrowserError("read_retirement_not_permitted", "No owned stalled-read helper is available to retire.")
                 # Revalidate under the RPC's dispatch/reader lock, not merely
                 # against the earlier public health snapshot.
-                retirement = self._rpc.retire_stalled_reads(expected_read_token)
+                try:
+                    retirement = self._rpc.retire_stalled_reads(expected_read_token)
+                except BrowserError as error:
+                    if getattr(error, "diagnostics", {}).get("owned_helper_exit_verified") is True:
+                        self.epoch = uuid.uuid4().hex
+                        error.diagnostics.update({"previous_epoch": old_epoch, "epoch": self.epoch,
+                            "browser_preserved": True, "replacement_started": False})
+                    raise
                 if retirement.get("owned_helper_exit_verified") is not True or self._rpc.process.poll() is None:
                     raise BrowserError("helper_retirement_unconfirmed", "Owned helper exit was not proven; replacement was not started.")
             if self._rpc:

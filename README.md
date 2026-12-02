@@ -2,11 +2,11 @@
 
 **Keep AI browser tasks moving through connection failures, timeouts, and broken page observations.**
 
-XyFlow grew out of a recurring problem: an AI could access the browser, encounter a popup or URL-verification error, and return without finishing the task. The user became the recovery system, repeatedly saying "try again" or manually repairing the Chrome connection. XyFlow provides a shared browser connection, fresh page observations, and structured recovery so agents have a supported path to continue ordinary work.
+XyFlow grew out of a recurring problem: an AI could access the browser, encounter a popup or URL-verification error, and return without finishing the task. The user became the recovery system, repeatedly saying "try again" or manually repairing the Chrome connection. XyFlow provides coordinated browser workers, fresh page observations, and structured recovery so agents have a supported path to continue ordinary work.
 
 Created by **James Dye**, with AI-assisted implementation and review using OpenAI Codex. Built around Google's [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp); XyFlow supplies the coordination, action journal, identity checks, recovery logic, and feedback loop. It does not implement a browser engine.
 
-[Download a release](https://github.com/Xyloth/xyflow-browser/releases/latest) · [Install](docs/INSTALL.md) · [Development story](docs/DEVELOPMENT-STORY.md) · [Architecture](docs/ARCHITECTURE.md) · [Demo](docs/DEMO.md) · [25-tool reference](TOOL-CATALOG.md)
+[Download a release](https://github.com/Xyloth/xyflow-browser/releases/latest) · [Install](docs/INSTALL.md) · [Development story](docs/DEVELOPMENT-STORY.md) · [Architecture](docs/ARCHITECTURE.md) · [Demo](docs/DEMO.md) · [28-tool reference](TOOL-CATALOG.md)
 
 ![Actual isolated Chrome demo: one fixture submission, a blocked competing agent, and a suppressed duplicate request](docs/assets/reliability-demo.jpg)
 
@@ -24,15 +24,18 @@ XyFlow addresses several parts of that failure chain: it uses a direct Chrome De
 
 Actual workflow reports drove the iterations: missing keyboard interactions, tabs that intentionally close, editors that became unreadable, delayed reads that triggered reconnects, and older clients missing new capabilities. [Read the sequence of problems, decisions, and fixes.](docs/DEVELOPMENT-STORY.md)
 
+The December 2 release extends that work to concurrent sessions: independent connection workers and explicit observation repair address a shared recovery dependency found during actual use. [Read the incident, design decisions and verification scope.](docs/CONCURRENT-RECOVERY.md)
+
 ## What it does
 
 | Capability | Why it matters |
 |---|---|
-| **25 MCP tools** | Observe, navigate, click, fill, press keys, drag accessible elements, capture screenshots, inspect receipts, and coordinate recovery. |
-| **One shared browser coordinator** | Each agent has its own identity; short tab leases coordinate cooperating clients. |
+| **28 MCP tools** | Observe, navigate, click, fill, press keys, drag accessible elements, capture screenshots, inspect receipts, and coordinate recovery. |
+| **Independent connection workers** | A bounded pool gives agents persistent worker affinity while shared target coordination preserves tab ownership. |
 | **Fresh-document targeting** | Stable tab IDs, transport epochs, document checks, and observation tokens reject stale input. |
 | **Durable action receipts** | Reusing a request ID reads the existing outcome rather than dispatching again. Uncertain outcomes require reconciliation. |
 | **Bounded recovery** | Distinguish navigation races, slow reads, actual disconnects, pending consent, and unknown input outcomes. |
+| **Connection repair with preserved evidence** | Restore observation after a connection failure without erasing another agent's uncertain action or automatically repeating it. |
 | **Compact observations** | Read a subtree or text match, paginate, and avoid returning duplicate full-page content. |
 | **Shared improvement log** | Record normalized failures, workarounds, limitations, and ideas without copying page contents or credentials. |
 | **Optional desktop recovery wrapper** | Coordinate observed click/key/scroll/drag actions when a supported host supplies its desktop runtime. |
@@ -41,11 +44,11 @@ Actual workflow reports drove the iterations: missing keyboard interactions, tab
 flowchart LR
     A[AI clients / MCP] --> B[Per-client adapters]
     B --> C[Local Windows named pipe]
-    C --> D[Shared Python coordinator]
-    D <--> E[(SQLite action journal)]
-    D --> F[Chrome DevTools MCP]
-    F --> G[Chrome]
-    D --> H[Recovery and feedback]
+    C --> D[Shared Python pool supervisor]
+    D <--> E[(Affinity, routing and action journals)]
+    D --> F[Independent connection workers]
+    F --> G[Chrome / managed task windows]
+    D --> H[Target coordination, recovery and feedback]
 ```
 
 The controller, diagnostics, and recovery checks are deterministic local code. They make **no model API calls**. The AI client using these tools still incurs its normal model usage.
@@ -65,7 +68,7 @@ The optional native helper requires a host-provided supported `@oai/sky` runtime
 
 ## Evidence, with its scope intact
 
-The public 0.4.1 release passed **645 Python tests with zero skips**, including disposable real-Chrome fixtures, and **43 native-wrapper fixture tests**. Its dependencies were installed into a separate environment, and the reproducible browser demo verified lease conflict and duplicate-request suppression. [Read the public validation evidence.](VALIDATION.md)
+The public 0.5.0 release passed **753 Python tests with zero skips**, including disposable real-Chrome fixtures, and **43 native-wrapper fixture tests**. The new pooled-browser test verifies continued access through a separate helper, exact helper replacement, retained uncertainty and no automatic replay. The tested runtime fingerprint was unchanged throughout the full run. [Read the public validation evidence.](VALIDATION.md)
 
 Earlier private 0.4.0 records include a controlled endurance exercise with two clients, three owned-helper crashes, and 48 fixture submissions observed exactly once. Those historical results remain distinct from the new public tests. Neither establishes an uptime guarantee or universal exactly-once website behavior.
 

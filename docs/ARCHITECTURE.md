@@ -10,13 +10,18 @@ flowchart TB
     end
     A --> P[Current-user Windows named pipe]
     B --> P
-    P --> C[Shared Python coordinator]
-    C <--> J[(SQLite WAL / FULL action journal)]
-    C --> I[Observation and document identity checks]
-    C --> L[Tab leases and transport epochs]
+    P --> C[Shared Python pool supervisor]
+    C <--> J[(SQLite affinity and request routing)]
+    C --> W1[Independent worker A]
+    C --> W2[Independent worker B]
+    W1 <--> A1[(Original action journal A)]
+    W2 <--> A2[(Original action journal B)]
+    W1 --> I[Observation and document identity checks]
+    W2 --> I
+    C --> L[Shared stable-target leases and uncertainty]
     C --> R[Typed bounded recovery planner]
     C --> F[(Sanitized feedback store)]
-    I --> D[Pinned Chrome DevTools MCP]
+    I --> D[Pinned Chrome DevTools MCP helpers]
     D --> CH[Chrome]
     R -. advisory fallback .-> N[Optional desktop wrapper]
     N --> H[Host-supplied supported native runtime]
@@ -29,7 +34,7 @@ flowchart TB
 2. **Observe.** Read fresh evidence. Its token binds the actor, page, document, and observation. An optional control UID must appear in that observation.
 3. **Acquire.** Obtain the tab's short exclusive lease. This coordinates cooperating clients; it does not block human input.
 4. **Validate and persist.** Present the actor, lease, observation, request ID, and action. Validate them and record intent before dispatch.
-5. **Dispatch once.** Send input through the pinned backend. Duplicate requests return receipts. Unknown prior input blocks unrelated new mutations until reconciled.
+5. **Dispatch once.** Send input through the pinned backend. Duplicate requests return receipts. Unknown prior input fences its affected target until reconciled; it is not silently replayed on a replacement worker.
 6. **Observe the result.** Separate acknowledgment from post-action observation. Navigation or closure can invalidate an observation without making input fail.
 7. **Reconcile.** Record an outcome supported by fresh evidence. Complete the task only when its actual result is observed.
 
@@ -79,6 +84,8 @@ Stalled-read retirement requires matching actor/incident/epoch/read evidence and
 
 ## Optional native component
 
+Version 0.5.0 adds a pool supervisor above the per-worker controllers. Actor affinity, request routing and global stable-target coordination remain shared; helper processes, document observations and controller locks are independent. Thus a blocked backend call need not hold every agent's controller lock. Historical receipts remain in their original journals, including the primary journal from an earlier single-worker installation. See [concurrent recovery](CONCURRENT-RECOVERY.md).
+
 `desktop/recovery.mjs` receives an initialized supported runtime from its host. It adds observation tokens, cooperative coordination, receipts, bounded diagnostics, and screenshot coordinate binding. It does not distribute the runtime, implement another driver, or override permissions.
 
 It cannot prove native input settled after the issuing runtime disappears. That state remains `UNPROVEN_NATIVE_SETTLEMENT`; deleting its receipt is not recovery.
@@ -89,6 +96,7 @@ It cannot prove native input settled after the issuing runtime disappears. That 
 |---|---|
 | MCP tools | `browser_workstation/mcp_server.py`, `run_mcp.py` |
 | Coordinator and action contracts | `browser_workstation/core.py`, `broker.py` |
+| Worker pool, affinity and shared target coordination | `browser_workstation/pool.py` |
 | Browser connection and identity | `browser_workstation/backend.py`, `backend-entry.mjs` |
 | Windows transport | `browser_workstation/ipc.py` |
 | Release identity | `browser_workstation/build_info.py` |

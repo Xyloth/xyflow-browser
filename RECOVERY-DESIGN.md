@@ -8,6 +8,8 @@ unreachable or powered-off PC reachable.
 
 ## Architecture
 
+The 0.5.0 extension adds independent connection workers and separates restoring observations from resolving prior input. Its production case, bounded allocation policy, ownership checks and verification contract are described in [concurrent-session recovery](docs/CONCURRENT-RECOVERY.md). The following slow-read procedure remains applicable to each worker.
+
 ```mermaid
 flowchart TD
   A[Authorized task and verified outcome] --> B[Current XyFlow adapter]

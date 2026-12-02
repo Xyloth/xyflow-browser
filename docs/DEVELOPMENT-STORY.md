@@ -167,6 +167,16 @@ The public source fingerprint is an integrity comparison, not a digital signatur
 
 That distinction is part of the project's standard: a record should say what was observed, what changed, and what remains unproven.
 
+## December 2 — Keep one session's recovery from blocking the others
+
+**Observed problem.** With several agents using the workstation, a failed connection and two unresolved actions from other sessions prevented a new task from recovering. The original reconnect guard protected shared work, but its interaction with reconciliation created a circular dependency: resolving an action needed the connection that could not yet be repaired.
+
+**User priority.** A recoverable managed page could be sacrificed if necessary; a shared outage stopping every unrelated task was the worse outcome. More windows were acceptable, provided allocation stayed bounded and agents preferred their own prior workspaces.
+
+**Design change.** Version 0.5.0 separates observation recovery from transaction outcome. An explicit repair retires the exact owned helper with exit proof and keeps historical receipts unchanged. A bounded worker pool isolates controller calls while sharing stable-target coordination and original request ownership. Recovery guidance now incorporates the connection's actual availability rather than promising reads that cannot run.
+
+**Engineering lesson.** Individually sensible checks need testing in combination under concurrent use. The new coverage exercises that composition, including timed-out input with zero outstanding caller entries, foreign unresolved actions, helper replacement, worker saturation and retained ownership. The [detailed design record](CONCURRENT-RECOVERY.md) preserves the observed cause, tradeoffs and limitations without publishing private session data.
+
 ### A clean machine challenged the tests
 
 The first public Windows CI run installed successfully on Python 3.12 and 3.13, then failed two assertions on each runner. The runner supplied a short temporary-directory alias while the controller returned the canonical full path. Both named the same directory. Local testing had not exposed that difference.

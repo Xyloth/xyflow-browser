@@ -25,10 +25,12 @@ RECOVERY_CODES = DENIALS | READ_RACES | PENDING_READ | CONNECTION_ERRORS | froze
     "POST_ACTION_OBSERVATION_UNAVAILABLE", "INVALID_ARGUMENT", "INVALID_URL", "UNKNOWN_METHOD", "UNSUPPORTED",
     "AMBIGUOUS_TARGET", "NOT_FOUND", "BACKEND_ERROR", "INTERNAL_ERROR", "INTERACTION_TIMEOUT", "OPERATION_TIMEOUT", "PARTIAL_OBSERVATION",
     "REQUEST_NOT_FOUND", "REQUEST_OWNER_MISMATCH", "REQUEST_CONFLICT", "REPLAY_NOT_ALLOWED", "RECOVERY_RETRY_EXHAUSTED",
-    "READ_RETIREMENT_NOT_PERMITTED", "READ_RETIREMENT_CHANGED", "HELPER_RETIREMENT_UNCONFIRMED"})
+    "READ_RETIREMENT_NOT_PERMITTED", "READ_RETIREMENT_CHANGED", "HELPER_RETIREMENT_UNCONFIRMED",
+    "CONNECTION_REPAIR_NOT_NEEDED", "CONNECTION_REPAIR_CHANGED", "REPAIR_OUTCOME_UNKNOWN",
+    "HELPER_IDENTITY_CHANGED", "HELPER_RETIREMENT_CHANGED", "HELPER_DRAIN_UNCONFIRMED"})
 OPERATIONS = frozenset({"status", "list_pages", "observe", "screenshot", "acquire", "renew", "release", "open_page",
     "navigate", "click", "fill", "upload", "press_key", "drag", "receipt", "reconcile", "reconcile_closed",
-    "pause", "resume", "reconnect", "recovery_status", "recovery_plan"})
+    "pause", "resume", "reconnect", "repair_connection", "recovery_status", "recovery_plan"})
 
 
 @dataclass(frozen=True)
@@ -49,7 +51,8 @@ def classify(code: str) -> FailureClass:
         return FailureClass("page_dialog")
     if code in PENDING_READ:
         return FailureClass("read_pending")
-    if code in {"READ_RETIREMENT_NOT_PERMITTED", "READ_RETIREMENT_CHANGED", "HELPER_RETIREMENT_UNCONFIRMED"}:
+    if code in {"READ_RETIREMENT_NOT_PERMITTED", "READ_RETIREMENT_CHANGED", "HELPER_RETIREMENT_UNCONFIRMED",
+                "HELPER_IDENTITY_CHANGED", "HELPER_RETIREMENT_CHANGED", "HELPER_DRAIN_UNCONFIRMED", "REPAIR_OUTCOME_UNKNOWN"}:
         return FailureClass("read_retirement_unproven")
     if code in CONNECTION_ERRORS:
         return FailureClass("connection_failure")
@@ -289,7 +292,7 @@ class RecoveryJournal:
                                         "state", "created", "updated", "failures", "automatic_retries", "resolution", "release", "read_token")}
 
 
-def plan(incident, *, epoch, fences, budget):
+def plan(incident, *, epoch, fences, budget, connection=None):
     """Pure planner. Only server-observed incident and coordination state count."""
     code = incident["error_code"] if incident else None
     failure = classify(code)
@@ -301,18 +304,64 @@ def plan(incident, *, epoch, fences, budget):
     page_id = incident.get("page_id") if incident else None
     params = {"page_id": page_id} if page_id is not None else {}
     observe = action("fresh_observation", "browser_observe" if params else "browser_list_pages", params)
+    # Transport repair is a separate availability operation, never action
+    # reconciliation. A dead connection cannot supply the evidence that the
+    # retained action fences need, so restore observation first when eligible.
+    connection = connection if isinstance(connection, dict) else None
+    health = connection.get("read_recovery", {}) if connection else {}
+    gate = connection.get("connection_gate", {}) if connection else {}
+    subtype = gate.get("failure", {}).get("subtype")
+    connection_state = connection.get("browser_connection") if connection else None
+    unavailable = connection_state == "reconnect_required" or health.get("state") == "fatal"
+    dead_reads = health.get("state") == "fatal" and health.get("dead_helper_read_retirement_eligible") is True
+    late_stop = health.get("last_late_code") if health.get("late_terminal_notice_pending") else None
+    repair_plan = None
+    if connection:
+        result["connection"] = connection
+        result["reads_available"] = connection_state in {"connected", "owned_test"} and not health.get("pending_read_count") and not health.get("late_terminal_notice_pending")
+        if fences.get("paused"):
+            repair_plan = ("operator_paused", action("preserve_operator_pause"))
+        elif not fences.get("journal_available", True):
+            repair_plan = ("durability_blocked", action("inspect_local_storage"))
+        elif connection_state == "access_denied" or gate.get("state") == "denied" or late_stop in DENIALS or subtype == "explicit_denial":
+            repair_plan = ("stopped_for_operation", action("respect_enforced_denial"))
+        elif late_stop in {"AUTH_REQUIRED", "AUTHENTICATION_REQUIRED", "NOT_ENROLLED"} or subtype == "authentication_required":
+            repair_plan = ("needs_user_action", action("resolve_authentication_or_enrollment"))
+        elif connection_state == "awaiting_authorization" or gate.get("state") == "pending" or late_stop == "CONSENT_REQUIRED" or subtype == "consent_required":
+            repair_plan = ("consent_pending", action("inspect_connection_status", "browser_status"))
+        elif late_stop == "DIALOG_OPEN" or subtype == "dialog_open":
+            repair_plan = ("dialog_needs_observation", action("inspect_visible_dialog"))
+        elif (health.get("pending_read_count") or health.get("outstanding_request_count") or health.get("state") in {"draining", "stalled"}) and not dead_reads:
+            repair_plan = ("wait_for_read_drain", action("inspect_connection_status", "browser_status"))
+        elif unavailable:
+            if fences.get("active_leases"):
+                repair_plan = ("awaiting_lease_owner", action("wait_for_lease_release", "browser_status"))
+            elif (health.get("pending_read_count") or health.get("outstanding_request_count") or health.get("state") in {"draining", "stalled"}) and not dead_reads:
+                repair_plan = ("wait_for_read_drain", action("inspect_connection_status", "browser_status"))
+            elif (type(health.get("pending_read_count")) is int and type(health.get("outstanding_request_count")) is int
+                    and health.get("state") in {"ready", "fatal"} and (not health.get("late_terminal_notice_pending") or late_stop == "CONNECTION_LOST")):
+                repair_plan = ("connection_repair_available", action("restore_observation_connection", "browser_repair_connection", {"expected_epoch": epoch},
+                    "Supply a new repair request_id. Retire only the exact owned failed helper with verified exit; keep every uncertain action receipt and do not replay input."))
+            else:
+                repair_plan = ("connection_review", action("inspect_connection_status", "browser_status"))
     if failure.category == "enforced_denial":
         result.update(state="stopped_for_operation", next_action=action("respect_enforced_denial", reason="Do not retry this denied operation through another control path."))
     elif failure.category == "authentication_or_enrollment":
         result.update(state="needs_user_action", requires_user_action=True, next_action=action("resolve_authentication_or_enrollment", reason="A sign-in or enrollment requirement is distinct from a read failure; do not invoke saved passwords."))
     elif code == "JOURNAL_UNAVAILABLE":
         result.update(state="durability_blocked", next_action=action("inspect_local_storage", reason="Restore durable journaling before any browser mutation."))
+    elif repair_plan:
+        result.update(state=repair_plan[0], next_action=repair_plan[1], requires_user_action=repair_plan[0] == "needs_user_action",
+                      follow_up="After a successful repair, relist and rebind stable targets. Unknown actions remain fenced until their owners reconcile fresh evidence; unrelated healthy targets remain usable.")
     elif fences.get("own_unresolved"):
         receipt = fences["own_unresolved"][0]
         result.update(state="reconciliation_required", next_action=action("inspect_owned_receipt", "browser_receipt", {"request_id": receipt["request_id"]}),
                       follow_up="Relist and bind stable target after an epoch change. Use reconcile_closed for authoritative closed-target evidence; never repeat the original input.")
     elif fences.get("other_unresolved_count", 0):
-        result.update(state="awaiting_action_owner", next_action=action("await_owner_reconciliation", reason="Another actor has an uncertain action on this target; reads remain available."))
+        reason = ("Another actor has an uncertain action on this target; reads remain available."
+                  if connection is None or result.get("reads_available") else
+                  "Another actor has an uncertain action on this target. Inspect current connection status before attempting fresh evidence.")
+        result.update(state="awaiting_action_owner", next_action=action("await_owner_reconciliation", reason=reason))
     elif fences.get("paused") or code == "PAUSED":
         result.update(state="operator_paused", next_action=action("preserve_operator_pause"))
     elif incident and incident["state"] in {"resolved", "reconciled"}:
@@ -358,4 +407,5 @@ def plan(incident, *, epoch, fences, budget):
         result.update(state="fresh_evidence_needed" if incident else "ready", next_action=observe)
     result["unresolved_pending_read_evidence"] = bool(incident and code in PENDING_READ and incident["state"] in {"open", "exhausted"})
     result["shared_connection_change_blocked"] = bool(fences.get("active_leases") or fences.get("global_unresolved_count") or result["unresolved_pending_read_evidence"])
+    result["explicit_observation_repair_available"] = result["state"] == "connection_repair_available"
     return result

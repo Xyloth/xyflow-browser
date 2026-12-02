@@ -41,7 +41,7 @@ _OBSERVATION_BYTES = 180 * 1024
 class Controller:
     """Synchronous, thread-safe facade; one process may own each state directory."""
 
-    def __init__(self, backend, state_dir, *, clock=None, observation_ttl=30.0):
+    def __init__(self, backend, state_dir, *, clock=None, observation_ttl=30.0, owner_liveness=None):
         self.backend = backend
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -53,6 +53,7 @@ class Controller:
         self._instance_id = secrets.token_hex(16)  # nonsecret journal generation, not an access token
         self._fingerprint_capacity = 4096
         self._owner_file = None
+        self._owner_liveness = owner_liveness
         self._claim_state_directory()
         try:
             self._db = sqlite3.connect(self.state_dir / "actions.sqlite", timeout=5,
@@ -71,6 +72,12 @@ class Controller:
                   target_id TEXT, instance_id TEXT
                 );
                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS connection_repairs (
+                  request_id TEXT PRIMARY KEY, client_id TEXT NOT NULL,
+                  expected_epoch TEXT NOT NULL, backend_epoch TEXT NOT NULL,
+                  state TEXT NOT NULL, result_json TEXT,
+                  created REAL NOT NULL, updated REAL NOT NULL
+                );
             """)
             columns = {row[1] for row in self._db.execute("PRAGMA table_info(actions)")}
             for column in ("target_id", "instance_id"):
@@ -83,6 +90,7 @@ class Controller:
                     self._db.execute(f"ALTER TABLE actions ADD COLUMN {column} {declaration}")
             self._db.execute("UPDATE actions SET state='unknown', error_code='BROKER_RESTART', "
                              "updated=? WHERE state IN ('prepared','in_flight')", (time.time(),))
+            self._db.execute("UPDATE connection_repairs SET state='unknown', updated=? WHERE state='prepared'", (time.time(),))
             self._paused = self._db.execute("SELECT value FROM settings WHERE key='paused'").fetchone()
             self._paused = bool(self._paused and self._paused[0] == "true")
             self._backend_epoch = str(getattr(backend, "epoch", "unstarted"))
@@ -156,6 +164,94 @@ class Controller:
             self._observations = {k: v for k, v in self._observations.items() if v["client"] != client_id}
             return {"ok": True, "fenced_leases": leases - len(self._leases),
                     "fenced_observations": observations - len(self._observations)}
+
+    def coordination_snapshot(self, *, blocking=False):
+        """Internal supervisor metadata, never a public receipt-discovery API.
+
+        A busy worker must not hold the supervisor waiting on a browser call.
+        No page contents, URLs, typed values or browser observations are returned.
+        """
+        if not self._lock.acquire(blocking=blocking):
+            return {"busy": True}
+        try:
+            if self._closed:
+                return {"busy": False, "closed": True}
+            self._prune()
+            actions = [dict(row) for row in self._db.execute(
+                "SELECT request_id,client_id,target_id,page_id,state,operation,reconciliation FROM actions")]
+            return {"busy": False, "closed": False, "epoch": self._epoch,
+                    "paused": self._paused, "journal_available": not self._journal_fault,
+                    "leases": [{key: lease.get(key) for key in ("client", "target_id", "expires")} | {"page_id": page}
+                               for page, lease in self._leases.items()],
+                    "actions": actions,
+                    "unresolved": [row for row in actions if row["state"] in ("prepared", "in_flight", "unknown")
+                                   and row["reconciliation"] is None],
+                    "repair_pending": self._db.execute(
+                        "SELECT 1 FROM connection_repairs WHERE state='prepared' LIMIT 1").fetchone() is not None}
+        finally:
+            self._lock.release()
+
+    def is_idle(self):
+        state = self.coordination_snapshot()
+        return not (state.get("busy") or state.get("closed") or state.get("leases") or state.get("repair_pending"))
+
+    def _public_owner_summary(self, rows):
+        owners = {}
+        for row in rows:
+            actor = row["client_id"]
+            if actor not in owners:
+                state = "unknown"
+                if self._owner_liveness is not None:
+                    try:
+                        observed = self._owner_liveness(actor)
+                        value = observed.get("state") if isinstance(observed, dict) else observed
+                        if value in {"live", "exited", "unknown"}:
+                            state = value
+                    except Exception:
+                        pass  # Permission/query failure is unknown, never proof of exit.
+                owners[actor] = {"owner_ref": recovery_digest("owner:" + actor), "liveness": state,
+                                 "unresolved_count": 0, "stages": {}}
+            owners[actor]["unresolved_count"] += 1
+            stages = owners[actor]["stages"]
+            stages[row["state"]] = stages.get(row["state"], 0) + 1
+        return list(owners.values())[:20]
+
+    def _connection_for_recovery(self):
+        """Non-starting, bounded status fields only; old fake backends stay supported."""
+        if not hasattr(self.backend, "connection_status"):
+            return None
+        try:
+            source = self.backend.connection_status()
+            if not isinstance(source, dict):
+                return {"browser_connection": "unknown"}
+            gate = source.get("connection_gate", {})
+            health = source.get("read_recovery", {})
+            state = source.get("browser_connection")
+            allowed = {"connected", "owned_test", "idle", "not_started", "awaiting_authorization", "reconnect_required",
+                       "access_denied", "unknown", "not_applicable"}
+            result = {"browser_connection": state if state in allowed else "unknown"}
+            if isinstance(gate, dict) and gate.get("state") in {"idle", "pending", "connected", "failed", "denied", "not_applicable"}:
+                result["connection_gate"] = {"state": gate["state"]}
+                failure = gate.get("failure")
+                if isinstance(failure, dict) and failure.get("subtype") in {
+                        "explicit_denial", "authentication_required", "consent_required", "dialog_open",
+                        "connection_timeout", "endpoint_unavailable", "transport_disconnected", "connection_failed"}:
+                    result["connection_gate"]["failure"] = {"subtype": failure["subtype"]}
+            if isinstance(health, dict):
+                result["read_recovery"] = {key: health[key] for key in ("pending_read_count", "outstanding_request_count")
+                                           if type(health.get(key)) is int and health[key] >= 0}
+                if health.get("state") in {"ready", "draining", "stalled", "fatal", "not_started"}:
+                    result["read_recovery"]["state"] = health["state"]
+                if type(health.get("late_terminal_notice_pending")) is bool:
+                    result["read_recovery"]["late_terminal_notice_pending"] = health["late_terminal_notice_pending"]
+                if type(health.get("dead_helper_read_retirement_eligible")) is bool:
+                    result["read_recovery"]["dead_helper_read_retirement_eligible"] = health["dead_helper_read_retirement_eligible"]
+                code = str(health.get("last_late_code", "")).upper()
+                if code in _DENIED | {"CONSENT_REQUIRED", "DIALOG_OPEN", "CONNECTION_LOST"}:
+                    result["read_recovery"]["last_late_code"] = code
+            return result
+        except Exception:
+            return {"browser_connection": "unknown"}
 
     def _sync_epoch(self, force=False):
         current = str(getattr(self.backend, "epoch", "unstarted"))
@@ -268,6 +364,8 @@ class Controller:
         own = [self._receipt(row) for row in rows if row["client_id"] == client]
         return {"own_unresolved": own[:20], "other_unresolved_count": sum(row["client_id"] != client for row in rows),
                 "global_unresolved_count": len(all_rows), "active_leases": len(self._leases),
+                "unresolved_owners": self._public_owner_summary([row for row in all_rows if row["client_id"] != client]),
+                "unresolved_owner_details_truncated": len({row["client_id"] for row in all_rows if row["client_id"] != client}) > 20,
                 "other_lease": any(lease["client"] != client and (page_id is None or number == page_id)
                                     for number, lease in self._leases.items()),
                 "paused": self._paused, "journal_available": not self._journal_fault}
@@ -277,7 +375,7 @@ class Controller:
         target = incident["target_id"] if incident else self._known_target(client, page_id)
         scope = incident["scope_digest"] if incident else self._recovery.scope(self._epoch, page_id, target)
         result = recovery_plan(incident, epoch=self._epoch, fences=self._recovery_fences(client, page_id, target),
-                               budget=self._recovery.budget(client, scope))
+                               budget=self._recovery.budget(client, scope), connection=self._connection_for_recovery())
         if incident:
             result["incident"] = self._recovery.public(incident)
         return result
@@ -342,7 +440,7 @@ class Controller:
     def _failure_context(method, error=None):
         # dispatched refers to this call only. A failed observe immediately
         # after a click must never be read as proof that the click did nothing.
-        operation = method if isinstance(method, str) and method in _MUTATIONS | {"open_page", "observe", "acquire", "renew", "screenshot", "list_pages", "status", "receipt", "reconcile", "reconcile_closed", "pause", "resume", "release", "reconnect"} else "unknown"
+        operation = method if isinstance(method, str) and method in _MUTATIONS | {"open_page", "observe", "acquire", "renew", "screenshot", "list_pages", "status", "receipt", "reconcile", "reconcile_closed", "pause", "resume", "release", "reconnect", "repair_connection"} else "unknown"
         if operation in _MUTATIONS | {"open_page"}:
             dispatched = getattr(error, "dispatched", None)
             acknowledged = getattr(error, "input_acknowledged", None)
@@ -487,6 +585,8 @@ class Controller:
             self._schema(p, ())
             pages = self._read(self.backend.list_pages)
             return {"ok": True, "epoch": self._epoch, "pages": pages}
+        if method == "repair_connection":
+            return self._repair_connection(p, client)
         if method == "reconnect":
             self._schema(p, {"retire_stalled_read", "expected_epoch", "incident_id"})
             retire = p.get("retire_stalled_read", False)
@@ -968,6 +1068,121 @@ class Controller:
             result["element_exceeds_budget"] = True
         return result
 
+    def _repair_connection(self, p, client):
+        """Retire only a failed owned helper, preserving all uncertain input.
+
+        The durable ticket makes transport replacement idempotent. It is not an
+        action receipt and never proves that an earlier website effect finished.
+        The backend rechecks its own pending work atomically and proves exact
+        process exit; zero outstanding counters alone are never that proof.
+        """
+        self._schema(p, {"expected_epoch", "request_id"}, {"expected_epoch", "request_id"})
+        request_id = self._identifier(p["request_id"], "request_id")
+        if not isinstance(p["expected_epoch"], str) or not 1 <= len(p["expected_epoch"]) <= 128:
+            raise CoreError("INVALID_ARGUMENT", "expected_epoch must be a bounded current controller identity.")
+        prior = self._db.execute("SELECT * FROM connection_repairs WHERE request_id=?", (request_id,)).fetchone()
+        if prior:
+            if prior["client_id"] != client:
+                raise CoreError("REQUEST_OWNER_MISMATCH", "The repair ticket belongs to another actor.")
+            if prior["expected_epoch"] != p["expected_epoch"]:
+                raise CoreError("REQUEST_CONFLICT", "A repair request ID cannot describe a different connection.")
+            response = json.loads(prior["result_json"]) if prior["result_json"] else {
+                **self._error("REPAIR_OUTCOME_UNKNOWN", "The earlier repair did not record a terminal result; inspect current connection state before another explicit repair.", ambiguous=True),
+                "repair_ticket": {"request_id": request_id, "state": "unknown"},
+                "automatic_replay_allowed": False}
+            return {**response, "replayed": True, "current_epoch": self._epoch}
+        if self._db.execute("SELECT 1 FROM actions WHERE request_id=?", (request_id,)).fetchone():
+            raise CoreError("REQUEST_CONFLICT", "This request ID already identifies a browser action.")
+        self._active()
+        self._check_epoch(p)
+        if self._leases:
+            raise CoreError("LEASE_BUSY", "Release or let all live leases expire before replacing this shared helper.")
+        if not callable(getattr(self.backend, "repair_connection", None)):
+            raise CoreError("UNSUPPORTED", "The backend cannot prove exact helper retirement for observation recovery.")
+        status = self._connection_for_recovery()
+        health = status.get("read_recovery", {}) if isinstance(status, dict) else {}
+        gate = status.get("connection_gate", {}) if isinstance(status, dict) else {}
+        gate_stop = {"explicit_denial": "ACCESS_DENIED", "authentication_required": "AUTHENTICATION_REQUIRED",
+                     "consent_required": "CONSENT_REQUIRED", "dialog_open": "DIALOG_OPEN"}.get(gate.get("failure", {}).get("subtype"))
+        if not health or health.get("state") not in {"ready", "draining", "stalled", "fatal", "not_started"}:
+            raise CoreError("PROTOCOL_ERROR", "Current handler status is unavailable; no repair was attempted.")
+        if health.get("late_terminal_notice_pending"):
+            code = health.get("last_late_code")
+            if code != "CONNECTION_LOST":
+                raise CoreError(code if code in _DENIED | {"CONSENT_REQUIRED", "DIALOG_OPEN"} else "PROTOCOL_ERROR",
+                                "A late terminal notice must be respected before replacing the connection.")
+        if gate_stop:
+            raise CoreError(gate_stop, "The connection reports an explicit stop; repair cannot bypass it.")
+        if status.get("browser_connection") == "access_denied" or gate.get("state") == "denied":
+            raise CoreError("ACCESS_DENIED", "Connection access was denied; replacement cannot bypass that denial.")
+        if status.get("browser_connection") == "awaiting_authorization" or gate.get("state") == "pending":
+            raise CoreError("CONSENT_REQUIRED", "Keep the existing consent attempt pending; no replacement was attempted.")
+        if health.get("state") == "not_started":
+            raise CoreError("CONNECTION_REPAIR_NOT_NEEDED", "No prior helper exists to retire; an ordinary read can establish the initial connection.")
+        pending, outstanding = health.get("pending_read_count"), health.get("outstanding_request_count")
+        if type(pending) is not int or type(outstanding) is not int:
+            raise CoreError("PROTOCOL_ERROR", "Current pending-handler counts are unavailable.")
+        dead_reads = health.get("state") == "fatal" and health.get("dead_helper_read_retirement_eligible") is True
+        if (pending or outstanding or health.get("state") in {"draining", "stalled"}) and not dead_reads:
+            raise CoreError("READ_PENDING", "A handler remains outstanding; repair cannot overlap live or unsettled handler work.")
+        if status.get("browser_connection") != "reconnect_required" and health.get("state") != "fatal":
+            raise CoreError("CONNECTION_REPAIR_NOT_NEEDED", "No failed connection requiring helper retirement is established.")
+        old_backend_epoch = self._backend_epoch
+        now = time.time()
+        self._journal_write("INSERT INTO connection_repairs(request_id,client_id,expected_epoch,backend_epoch,state,created,updated) VALUES(?,?,?,?,?,?,?)",
+                            (request_id, client, self._epoch, old_backend_epoch, "prepared", now, now))
+        response = None
+        state = "unknown"
+        try:
+            outcome = self.backend.repair_connection(expected_backend_epoch=old_backend_epoch)
+            if (not isinstance(outcome, dict) or outcome.get("owned_helper_exit_verified") is not True
+                    or outcome.get("previous_epoch") != old_backend_epoch
+                    or outcome.get("epoch") != str(getattr(self.backend, "epoch", ""))
+                    or outcome.get("epoch") == old_backend_epoch
+                    or outcome.get("browser_preserved") is not True
+                    or outcome.get("browser_close_requested") is not False
+                    or outcome.get("input_replayed") is not False):
+                raise CoreError("HELPER_RETIREMENT_UNCONFIRMED", "Exact helper exit and replacement evidence was not returned; original action receipts remain unresolved.", ambiguous=True)
+            self._sync_epoch(force=True)
+            proof = {"owned_helper_exit_verified": True, "previous_backend_epoch": old_backend_epoch,
+                     "backend_epoch": self._backend_epoch, "browser_preserved": True,
+                     "browser_close_requested": False, "input_replayed": False}
+            helper = outcome.get("retired_helper_instance")
+            if isinstance(helper, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", helper):
+                proof["retired_helper_instance"] = helper
+            historical = outcome.get("historical_unsettled_request_count")
+            if type(historical) is int and historical >= 0:
+                proof["historical_unsettled_request_count"] = historical
+            retired_reads = outcome.get("retired_pending_read_count")
+            if type(retired_reads) is int and retired_reads >= 0:
+                proof["retired_pending_read_count"] = retired_reads
+            proof["historical_actions_settled"] = False
+            state = "completed"
+            response = {"ok": True, "epoch": self._epoch, "source": "owned_helper_replacement",
+                        "repair_ticket": {"request_id": request_id, "state": state}, "proof": proof,
+                        "unresolved_actions_preserved": self._db.execute("SELECT COUNT(*) FROM actions WHERE state IN ('prepared','in_flight','unknown') AND reconciliation IS NULL").fetchone()[0],
+                        "prior_action_outcome": "not_inferred", "automatic_replay_allowed": False,
+                        "browser_consent_may_recur": True, "next_action": "relist_and_rebind_stable_targets"}
+        except (BrowserError, CoreError) as exc:
+            code = self._backend_code(exc) if isinstance(exc, BrowserError) else exc.code
+            response = {**self._error(code, "Connection repair did not complete. Preserve action receipts and inspect current connection status; the repair is not automatically repeated.", ambiguous=True),
+                        "repair_ticket": {"request_id": request_id, "state": state},
+                        "prior_action_outcome": "not_inferred", "automatic_replay_allowed": False}
+            evidence = getattr(exc, "diagnostics", {})
+            if isinstance(evidence, dict) and evidence.get("owned_helper_exit_verified") is True and evidence.get("previous_epoch") == old_backend_epoch:
+                self._sync_epoch(force=True)
+                response["proof"] = {"owned_helper_exit_verified": True, "previous_backend_epoch": old_backend_epoch,
+                                     "backend_epoch": self._backend_epoch, "replacement_completed": False}
+        except Exception:
+            response = {**self._error("REPAIR_OUTCOME_UNKNOWN", "Helper replacement returned no usable terminal result; inspect current connection state without replaying input.", ambiguous=True),
+                        "repair_ticket": {"request_id": request_id, "state": state}, "automatic_replay_allowed": False}
+        finally:
+            self._sync_epoch()
+        response["epoch"] = self._epoch
+        self._journal_write("UPDATE connection_repairs SET state=?,result_json=?,updated=? WHERE request_id=?",
+                            (state, json.dumps(response, separators=(",", ":")), time.time(), request_id))
+        return response
+
     def _active(self):
         if self._journal_fault:
             raise CoreError("JOURNAL_UNAVAILABLE", "Action journaling failed. Restore storage and restart the broker before further mutations.")
@@ -1044,6 +1259,8 @@ class Controller:
 
     def _existing(self, method, p, client):
         request_id = self._identifier(p.get("request_id"), "request_id")
+        if self._db.execute("SELECT 1 FROM connection_repairs WHERE request_id=?", (request_id,)).fetchone():
+            raise CoreError("REQUEST_CONFLICT", "This request ID already identifies a connection repair.")
         row = self._db.execute("SELECT * FROM actions WHERE request_id=?", (request_id,)).fetchone()
         if row is None:
             if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id):

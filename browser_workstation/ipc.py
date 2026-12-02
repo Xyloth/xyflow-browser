@@ -22,8 +22,10 @@ METHODS = frozenset({"status", "list_pages", "open_page", "observe", "acquire", 
                      "navigate", "click", "fill", "upload", "screenshot", "reconcile",
                      "pause", "resume", "reconnect", "receipt", "press_key", "drag",
                      "renew", "reconcile_closed", "recovery_status", "recovery_plan",
-                     "feedback_report", "feedback_list", "feedback_update"})
-MUTATIONS = frozenset({"open_page", "navigate", "click", "fill", "upload", "press_key", "drag"})
+                     "feedback_report", "feedback_list", "feedback_update",
+                     "repair_connection", "pool_status", "workspace"})
+MUTATIONS = frozenset({"open_page", "navigate", "click", "fill", "upload", "press_key", "drag",
+                       "repair_connection", "workspace"})
 
 if os.name == "nt":
     import pywintypes
@@ -293,6 +295,35 @@ class PipeServer:
                     # grants a new actor identity or dispatches its first action.
                     raise IPCError("identity_registry_unavailable", "The broker could not persist this adapter identity.") from None
             self._sessions[client_id] = identity
+
+    def owner_liveness(self, client_id):
+        """Read process evidence without exposing identity or granting takeover."""
+        result = {"state": "unknown", "provenance": "process_identity_unavailable",
+                  "observed_at": time.time()}
+        # Informational diagnostics must never invert the identity-recovery
+        # lock order (server -> controller). A busy identity check is unknown.
+        if not self._lock.acquire(blocking=False):
+            return {**result, "provenance": "identity_query_busy"}
+        try:
+            identity = self._sessions.get(client_id)
+        finally:
+            self._lock.release()
+        if identity is None:
+            return result
+        try:
+            exited = _identity_exited(identity)
+        except (IPCError, OSError):
+            return result
+        if not self._lock.acquire(blocking=False):
+            return {**result, "provenance": "identity_query_busy"}
+        try:
+            if self._sessions.get(client_id) != identity:
+                result["provenance"] = "process_identity_changed_during_check"
+                return result
+        finally:
+            self._lock.release()
+        result.update(state="exited" if exited else "live", provenance="verified_process_identity")
+        return result
 
     def _create_pipe(self, first: bool):
         access = win32pipe.PIPE_ACCESS_DUPLEX | win32file.FILE_FLAG_OVERLAPPED

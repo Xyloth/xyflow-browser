@@ -30,10 +30,35 @@ class ConsentConnectionGate {
     this.browser = undefined;
     this.pending = undefined;
     this.attemptCount = 0;
+    this.failure = undefined;
+  }
+  fail(error, phase) {
+    // Classification is fixed and intentionally excludes raw messages, URLs,
+    // browser titles and credentials. A lifecycle ID is correlation, not auth.
+    // Upstream BrowserManager wraps connect errors in a generic message.
+    // Inspect bounded causes locally so an explicit denial is never erased
+    // by that wrapper; none of the raw strings enter the returned metadata.
+    const messages = [];
+    const seen = new Set();
+    for (let cause = error; cause && messages.length < 8 && !seen.has(cause); cause = cause.cause) {
+      seen.add(cause); messages.push(String(cause.message ?? '').slice(0, 8192));
+    }
+    const message = messages.join(' ').toLowerCase();
+    const subtype = /access denied|permission denied|user rejected|consent denied|consent declined|policy denied|blocked by policy/.test(message)
+      ? 'explicit_denial' : /authentication|sign.in required/.test(message) ? 'authentication_required'
+      : /consent required|approval required/.test(message) ? 'consent_required'
+      : /dialog.*open/.test(message) ? 'dialog_open'
+      : /timeout|timed out/.test(message) ? 'connection_timeout'
+      : /econnrefused|could not connect|cannot connect/.test(message) ? 'endpoint_unavailable'
+      : /disconnect|socket|connection closed|connection lost/.test(message) ? 'transport_disconnected'
+      : 'connection_failed';
+    this.state = subtype === 'explicit_denial' ? 'denied' : 'failed';
+    if (!this.failure) this.failure = {subtype, phase,
+      timestamp: new Date().toISOString(), event_id: globalThis.crypto.randomUUID()};
   }
   status(start = false) {
     if (this.state === 'connected' && !this.browser?.connected) {
-      this.state = 'failed';
+      this.fail(new Error('Connection lost'), 'connected_transport');
     }
     if (start && this.state === 'idle') {
       this.state = 'pending';
@@ -42,17 +67,17 @@ class ConsentConnectionGate {
       // Its resolution is consumed even if the requesting client goes away.
       this.pending = Promise.resolve().then(() => this.connect()).then(browser => {
         this.browser = browser;
-        this.state = browser.connected ? 'connected' : 'failed';
-        browser.once('disconnected', () => { this.state = 'failed'; });
+        if (browser.connected) this.state = 'connected';
+        else this.fail(new Error('Connection lost'), 'connection_attempt');
+        browser.once('disconnected', () => { this.fail(new Error('Connection lost'), 'connected_transport'); });
       }, error => {
         // Preserve an explicit denial instead of disguising it as a socket
         // failure. Never forward the raw message (it may contain page data).
-        const message = String(error?.message ?? '').toLowerCase();
-        this.state = /access denied|permission denied|user rejected|consent denied|consent declined|policy denied|blocked by policy/.test(message)
-          ? 'denied' : 'failed';
+        this.fail(error, 'connection_attempt');
       });
     }
-    return {state: this.state, attempt_count: this.attemptCount};
+    return {state: this.state, attempt_count: this.attemptCount,
+      ...(this.failure ? {failure: {...this.failure}} : {})};
   }
   async requireConnected() {
     if (this.status().state !== 'connected') {
@@ -89,7 +114,8 @@ try {
 
 server.server.server.setRequestHandler('workstation/connection_status', {
   params: zod.object({start: zod.boolean()}).strict(),
-  result: zod.object({state: zod.string(), attempt_count: zod.number().int().nonnegative()}).strict(),
+  result: zod.object({state: zod.string(), attempt_count: zod.number().int().nonnegative(),
+    failure: zod.object({subtype: zod.string(), phase: zod.string(), timestamp: zod.string(), event_id: zod.string()}).strict().optional()}).strict(),
 }, async params => consentGate ? consentGate.status(params.start) : {state: 'not_applicable', attempt_count: 0});
 
 // BEGIN STATEFUL_READ_QUEUE
@@ -116,6 +142,98 @@ async function settledReadBatch(items, read) {
   return replies.map(reply => reply.value);
 }
 // END STATEFUL_READ_QUEUE
+
+// BEGIN MANAGED_WINDOWS
+// Fixed window lifecycle operations. There is no arbitrary CDP or JavaScript
+// API. Creation always starts at about:blank; normal navigation retains the
+// upstream URL policy. Python additionally requires its own creation ledger.
+async function managedWindowInventory(context) {
+  await context.ensureBrowser();
+  if (context.consumeReconnectNotice()) throw new Error('Connection lost');
+  const browser = context.browser;
+  const connection = browser._connection;
+  if (!browser.connected || !connection?.send) throw new Error('Connection lost');
+  const {targetInfos} = await connection.send('Target.getTargets');
+  if (!Array.isArray(targetInfos) || targetInfos.length > 10000 ||
+      targetInfos.some(t => !t || typeof t.targetId !== 'string' || !t.targetId || typeof t.type !== 'string') ||
+      new Set(targetInfos.map(t => t.targetId)).size !== targetInfos.length) {
+    throw new Error('Invalid target inventory');
+  }
+  const pages = await settledReadBatch(targetInfos.filter(t => t.type === 'page'), async target => {
+    const {windowId} = await connection.send('Browser.getWindowForTarget', {targetId: target.targetId});
+    if (!Number.isSafeInteger(windowId)) throw new Error('Invalid window identity');
+    return {raw: target.targetId, target_id: createHash('sha256').update(target.targetId).digest('hex'), window_id: windowId};
+  });
+  if (!browser.connected || browser !== context.browser || context.consumeReconnectNotice()) throw new Error('Connection lost');
+  return {browser, connection, pages,
+    all_target_ids: targetInfos.map(t => createHash('sha256').update(t.targetId).digest('hex'))};
+}
+
+async function createManagedWindow(context) {
+  const inventory = await managedWindowInventory(context);
+  const {targetId} = await inventory.connection.send('Target.createTarget', {url: 'about:blank', newWindow: true, background: true});
+  if (typeof targetId !== 'string' || !targetId || inventory.pages.some(p => p.raw === targetId)) throw new Error('Invalid created target');
+  // Consume target-created delivery before assigning a helper-local page ID.
+  let page;
+  for (let i = 0; i < 50; i++) {
+    await context.createPagesSnapshot();
+    page = context.getPages().find(p => p.targetId === targetId);
+    if (page) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const after = await managedWindowInventory(context);
+  const target = after.pages.find(p => p.raw === targetId);
+  if (!page || !target || inventory.pages.some(p => p.window_id === target.window_id) ||
+      after.pages.filter(p => p.window_id === target.window_id).length !== 1) throw new Error('Created window could not be verified');
+  return {ok: true, id: page.id, page_id: page.id, target_id: target.target_id,
+    window_id: target.window_id, url: 'about:blank', owned_created: true};
+}
+
+async function closeManagedWindow(context, params) {
+  const {connection, pages, all_target_ids} = await managedWindowInventory(context);
+  const targets = pages.filter(p => p.window_id === params.windowId);
+  const expected = new Set(params.expectedTargetIds);
+  // Complete authoritative inventory can establish prior closure even if a
+  // user already closed the owned window. A recycled window number grants no
+  // ownership over its new tabs, and moved owned targets are not "closed".
+  if (expected.size === params.expectedTargetIds.length &&
+      !all_target_ids.some(id => expected.has(id))) {
+    return {ok: true, window_id: params.windowId, closed_target_ids: [...expected],
+      already_closed: true, input_started: false,
+      remaining_window_target_count: targets.length, browser_preserved: true,
+      identity_source: 'cdp_target_inventory'};
+  }
+  if (!targets.length || expected.size !== params.expectedTargetIds.length ||
+      targets.length !== expected.size || targets.some(p => !expected.has(p.target_id))) {
+    return {ok: false, error: 'managed_window_changed', input_started: false};
+  }
+  await context.createPagesSnapshot();
+  for (const target of targets) {
+    const page = context.getPages().find(p => p.targetId === target.raw);
+    if (!page) return {ok: false, error: 'managed_window_changed', input_started: false};
+    page.throwIfDialogOpen();
+  }
+  // Close only the proven owned targets, never Browser.close/window.close.
+  // A human-created tab racing the inventory is therefore left open.
+  for (const target of targets) {
+    const result = await connection.send('Target.closeTarget', {targetId: target.raw});
+    if (result.success !== true) throw new Error('Owned target closure unconfirmed');
+  }
+  const after = await managedWindowInventory(context);
+  if (after.pages.some(p => expected.has(p.target_id))) throw new Error('Owned target closure unconfirmed');
+  return {ok: true, window_id: params.windowId, closed_target_ids: [...expected],
+    remaining_window_target_count: after.pages.filter(p => p.window_id === params.windowId).length,
+    browser_preserved: true, identity_source: 'cdp_target_inventory'};
+}
+// END MANAGED_WINDOWS
+server.server.server.setRequestHandler('workstation/new_managed_window', {
+  params: zod.object({}).strict(), result: zod.object({ok: zod.boolean()}).passthrough(),
+}, async () => queuedStatefulRead(context, () => createManagedWindow(context)));
+server.server.server.setRequestHandler('workstation/close_managed_window', {
+  params: zod.object({windowId: zod.number().int().nonnegative(),
+    expectedTargetIds: zod.array(zod.string().regex(/^[0-9a-f]{64}$/)).min(1).max(100)}).strict(),
+  result: zod.object({ok: zod.boolean()}).passthrough(),
+}, async params => queuedStatefulRead(context, () => closeManagedWindow(context, params)));
 
 // BEGIN SNAPSHOT_COVERAGE
 function snapshotCoverage(page, frames) {

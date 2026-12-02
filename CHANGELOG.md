@@ -2,6 +2,17 @@
 
 Dates describe documented releases. Versions 0.1.0–0.4.0 were imported from preserved archives as retrospective sanitized snapshots; they are not original Git development commits. See [provenance](docs/history/README.md).
 
+## 0.5.0 — Concurrent-session recovery, December 2, 2026
+
+- Separate connection repair from action reconciliation so a failed connection and another session's unresolved action cannot form a circular recovery dependency.
+- Preserve all uncertain action receipts and original ownership; restore observations only after verified retirement of the exact connection helper.
+- Add a bounded pool of independent workers, persistent actor affinity, shared target coordination, and owned-window allocation with durable request routing.
+- Classify connection failure phase and subtype, and make recovery guidance reflect actual connection availability.
+- Add read-only owner-liveness evidence without revealing process identity or granting another actor access to receipts.
+- Add three MCP tools: pool status, managed workspace allocation, and explicit connection repair; 28 tools total.
+
+See the [incident and design record](docs/CONCURRENT-RECOVERY.md) and [validation evidence](VALIDATION.md). The controller preserves Chrome's ordinary consent and authentication boundaries.
+
 ## 0.4.1 — Public distribution, November 29, 2026
 
 - Generalize workstation-specific installation paths and plugin configuration.
