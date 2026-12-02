@@ -41,6 +41,8 @@ An actor can explicitly resume a worker in its own recorded history to gather fr
 
 Repair is idempotent by ticket. A crash between retirement and receipt persistence remains an uncertain repair result; it does not authorize replay of website input. The existing strict reconnect and stalled-read retirement contracts remain available for their original cases.
 
+An already-exited helper can retain expired pure-read records that will never settle by further polling. Fresh fatal-state status with `dead_helper_read_retirement_eligible=true`, followed by a recovery plan selecting `browser_repair_connection`, exposes the explicit repair path for that case. The backend verifies the exact helper's exit and reader drain and rechecks late terminal stops before replacement. This is not permission to infer settlement from time or to erase uncertain input. See the current [tool catalog](../TOOL-CATALOG.md) for the complete conditions.
+
 ## Verification scope
 
 Regression tests reproduce the failed-connection plus foreign-uncertainty combination, preserve original action records, exercise exact helper retirement, and check isolation, capacity, ownership and approval handling. Disposable Chrome checks exercise actual helper processes and managed windows. Full executed counts and source evidence are recorded separately in [VALIDATION.md](../VALIDATION.md).

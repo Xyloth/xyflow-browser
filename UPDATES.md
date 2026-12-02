@@ -42,7 +42,9 @@ Version 0.5.0 separates connection availability from the outcome of a prior acti
 
 Navigation can invalidate an observation after successful input. Reobserve the stable target or destination and inspect the original receipt; do not automatically repeat the click.
 
-While `browser_connection.read_recovery.pending_read_count > 0`, use non-starting status only. Do not overlap another page read, input, or reconnect. A live transport does not prove its handlers settled.
+While `browser_connection.read_recovery.pending_read_count > 0`, normally use non-starting status only. Do not overlap another page read, input, or reconnect. A live transport does not prove its handlers settled.
+
+The 0.5.0 connection-repair exception is an already-exited exact owned helper: fresh status must report `read_recovery.state="fatal"` and `dead_helper_read_retirement_eligible=true`, and a fresh recovery plan must select `browser_repair_connection`. Only then use that explicit tool with the current epoch and a durable repair request ID. The backend revalidates eligible expired pure reads, helper exit, reader drain and terminal stops before replacement. This does not permit ordinary reads or input while pending, erase unknown actions, or bypass consent/authentication/denial. The older stalled-live-helper `browser_reconnect` exception below remains separate.
 
 Once drained, `late_terminal_notice_pending` is sticky. Inspect `last_late_code`; status polling never clears it. Respect access/authentication stops. An otherwise-permitted stateful call surfaces the preserved error before dispatch; inspect and reassess rather than blindly clearing it.
 
