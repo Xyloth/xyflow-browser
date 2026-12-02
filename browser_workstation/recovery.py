@@ -347,7 +347,7 @@ def plan(incident, *, epoch, fences, budget, connection=None):
     if failure.category == "enforced_denial":
         result.update(state="stopped_for_operation", next_action=action("respect_enforced_denial", reason="Do not retry this denied operation through another control path."))
     elif failure.category == "authentication_or_enrollment":
-        result.update(state="needs_user_action", requires_user_action=True, next_action=action("resolve_authentication_or_enrollment", reason="A sign-in or enrollment requirement is distinct from a read failure; do not invoke saved passwords."))
+        result.update(state="needs_user_action", requires_user_action=True, next_action=action("resolve_authentication_or_enrollment", reason="A sign-in or enrollment requirement is distinct from a transport failure. Honor current authorization, but use only observed supported sign-in controls; this plan neither operates browser-owned password menus nor clears an authentication stop."))
     elif code == "JOURNAL_UNAVAILABLE":
         result.update(state="durability_blocked", next_action=action("inspect_local_storage", reason="Restore durable journaling before any browser mutation."))
     elif repair_plan:

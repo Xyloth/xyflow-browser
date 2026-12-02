@@ -2,8 +2,8 @@
   "product": "XyFlow Browser",
   "version": "0.5.2",
   "status": "source_release_verified",
-  "production_source_sha256": "aa7f124ea2d664035ea92e9708d05fba751ce6640d585caf2cc32dfcaee5357f",
-  "validated_at_utc": "2026-12-02T18:14:00.858132+00:00",
+  "production_source_sha256": "7345af028e99667c527f6e93f502d48d20b90a3c232bd27928fdfbbb0f7975a4",
+  "validated_at_utc": "2026-12-02T18:18:13.892549+00:00",
   "tools": 29,
   "validation_scope": "public_source_release",
   "python_tests": {
