@@ -254,7 +254,11 @@ class RealOwnedControlAudit(unittest.TestCase):
         policy._browser_request = Mock(return_value=raw)
         with self.assertRaises(BrowserError) as ctx:
             policy._document_identity(self.page)
-        self.assertEqual(ctx.exception.code, 'access_denied')
+        self.assertEqual(ctx.exception.code, 'frame_identity_unverified')
+        self.assertEqual(ctx.exception.diagnostics, {
+            'phase': 'document_identity', 'reason': 'frame_origin_unverified',
+            'target_id': raw['target_id'], 'document_id': raw['document_id'],
+        })
 
     def test_new_tab_link_and_stale_uid_after_reload(self):
         before = {p['id'] for p in self.backend.list_pages()}

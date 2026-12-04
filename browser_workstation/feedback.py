@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 
 from . import __version__
-from .recovery import RECOVERY_CODES
+from .recovery import RECOVERY_CODES, safe_failure_diagnostics
 
 KINDS = ("failure", "limitation", "recovery", "idea")
 COMPONENTS = ("browser", "desktop", "connector", "workflow")
@@ -167,6 +167,8 @@ class FeedbackService:
         incident = recovery.get("incident", {}) if isinstance(recovery, dict) else {}
         related = incident.get("incident_id") if isinstance(incident, dict) else None
         related = related if isinstance(related, str) and IDENTIFIER.fullmatch(related) else None
+        diagnostics = safe_failure_diagnostics(warning.get("diagnostics") or error.get("diagnostics"))
+        provenance = "".join(f" {key}={diagnostics[key]}." for key in ("phase", "reason") if key in diagnostics)
         try:
             # Each failed attempt gets a durable event. Recovery incidence tracks
             # the related series/budget separately, without a second allowance.
@@ -176,7 +178,7 @@ class FeedbackService:
                          "related_id": related,
                          "summary": ("Fresh read recovered; prior input outcome was not inferred." if recovered else
                              "Usable result or accepted input had an observation limitation; task outcome still needs verification." if warning else
-                             "Browser operation returned a classified failure; consult its actor-owned recovery incident and receipt.")}, actor)
+                             "Browser operation returned a classified failure; consult its actor-owned recovery incident and receipt.") + provenance}, actor)
         except (sqlite3.Error, OSError, FeedbackError):
             self.logging_failures += 1
 

@@ -96,12 +96,16 @@ class OwnedEditorTests(unittest.TestCase):
                 raw=self.backend._browser_request('workstation/document_identity',{'pageId':page})
                 self.policy_from_real_identity(raw)._document_identity(page)
 
-    def test_real_opaque_sandbox_origin_still_denied(self):
+    def test_real_opaque_sandbox_origin_remains_blocked_as_unverified(self):
         page=self.page('/opaque')
         raw=self.backend._browser_request('workstation/document_identity',{'pageId':page})
         with self.assertRaises(BrowserError) as error:
             self.policy_from_real_identity(raw)._document_identity(page)
-        self.assertEqual(error.exception.code,'access_denied')
+        self.assertEqual(error.exception.code,'frame_identity_unverified')
+        self.assertEqual(error.exception.diagnostics, {
+            'phase': 'document_identity', 'reason': 'frame_origin_unverified',
+            'target_id': raw['target_id'], 'document_id': raw['document_id'],
+        })
 
     def test_actual_child_document_replacement_changes_identity_and_rejects_stale_key(self):
         page=self.page('/write');before=self.backend.observe(page)

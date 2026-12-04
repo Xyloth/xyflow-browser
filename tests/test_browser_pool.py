@@ -212,6 +212,100 @@ class BrowserPoolTests(unittest.TestCase):
         self.assertEqual(len(cancel_calls), 1)
         return source, approved
 
+    def retired_source_fixture(self):
+        """Use real offline plan/apply with public synthetic operator records."""
+        from browser_workstation.retired_attempts import apply_retirement, plan_retirement
+        from tests.test_retired_attempts import ExitedProcesses, NOW, make_operator_records
+        self.clock.value = NOW - 600
+        source, sibling = self.lane("actor-a"), self.lane("actor-b")
+        source.backend.gate_error = "consent_required"
+        self.assertEqual(self.call("list_pages")["error"]["code"], "CONSENT_REQUIRED")
+        worker, other = source.id, sibling.id
+        records = make_operator_records(self.temp.name, worker, source.backend.helper_instance, source.backend.attempt_id, NOW)
+        self.pool.close()
+        processes = ExitedProcesses()
+        plan = plan_retirement(self.temp.name, worker, **records, now=NOW, process_validator=processes)
+        receipt = apply_retirement(self.temp.name, plan["plan_id"], "retirement-fixture",
+                                  expected_plan_sha256=plan["plan_sha256"], now=NOW + 1, process_validator=processes)
+        self.clock.value = NOW + 1
+        self.pool = self.create_pool()
+        return self.pool._lanes[worker], self.pool._lanes[other], receipt
+
+    def test_retired_requester_stays_terminal_after_status_and_restart(self):
+        source, sibling, receipt = self.retired_source_fixture()
+        for repeat in range(2):
+            self.assertEqual(self.call("status")["browser_connection"]["browser_connection"], "retired_obsolete_requester")
+            self.assertEqual(self.call("list_pages")["error"]["code"], "CONNECTION_RETIRED")
+            self.assertEqual(self.workspace("actor-a", "not-replacement-" + str(repeat))["error"]["code"], "CONNECTION_RETIRED")
+            self.assertFalse(source.connection["read_recovery"]["reader_drain_proven"])
+            self.assertFalse(source.connection["read_recovery"]["late_result_fully_observed"])
+            self.assertEqual(source.backend.gate, "idle")
+            self.assertEqual(source.backend.calls, [])
+            self.assertTrue(source.unhealthy)
+            self.assertEqual(source.retired_receipt, receipt)
+            worker = source.id
+            self.pool.close()
+            self.pool = self.create_pool()
+            source = self.pool._lanes[worker]
+
+    def test_retired_explicit_replacement_reuses_approved_sibling_and_preserves_history(self):
+        source, approved, receipt = self.retired_source_fixture()
+        self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
+        count = len(self.browser.backends)
+        chosen = self.workspace("actor-a", "explicit-retired-replacement", replace_unhealthy=True)
+        self.assertTrue(chosen["ok"], chosen)
+        self.assertEqual(chosen["worker_id"], approved.id)
+        self.assertEqual(len(self.browser.backends), count)
+        self.assertEqual(source.backend.gate, "idle")
+        self.assertEqual(source.retired_receipt, receipt)
+        history = {row[0] for row in self.pool._db.execute("SELECT worker FROM history WHERE actor='actor-a'")}
+        self.assertEqual(history, {source.id, approved.id})
+        self.assertEqual(self.pool._db.execute("SELECT COUNT(*) FROM retired_attempt_receipts").fetchone()[0], 1)
+
+    def test_retired_replacement_waits_for_busy_approved_sibling_without_new_helper(self):
+        source, approved, receipt = self.retired_source_fixture()
+        self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
+        approved.busy = True
+        try:
+            count = len(self.browser.backends)
+            result = self.workspace("actor-a", "busy-retired-replacement", replace_unhealthy=True)
+            self.assertEqual(result["error"]["code"], "WORKER_BUSY")
+            self.assertEqual(len(self.browser.backends), count)
+            self.assertEqual(self.call("pool_status")["worker_id"], approved.id)
+            self.assertEqual(source.backend.gate, "idle")
+        finally:
+            approved.busy = False
+        self.assertTrue(self.call("list_pages")["ok"])
+
+    def test_retirement_does_not_remove_later_protected_stop_or_allow_replacement_escape(self):
+        source, approved, receipt = self.retired_source_fixture()
+        self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
+        self.pool._apply_connection_evidence(source, source.backend.connection_status(),
+            {"error": {"code": "ACCESS_DENIED"}}, source="fixture_late_evidence")
+        self.assertEqual(source.connection["browser_connection"], "retired_obsolete_requester")
+        self.assertEqual(source.stop_code, "ACCESS_DENIED")
+        self.assertEqual(self.workspace("actor-a", "protected-retirement", replace_unhealthy=True)["error"]["code"], "POOL_ACCESS_DENIED")
+        worker = source.id
+        self.pool.close()
+        self.pool = self.create_pool()
+        source = self.pool._lanes[worker]
+        self.assertEqual(source.connection["browser_connection"], "retired_obsolete_requester")
+        self.assertEqual(source.stop_code, "ACCESS_DENIED")
+        self.assertEqual(self.call("list_pages", actor="actor-b")["error"]["code"], "POOL_ACCESS_DENIED")
+        self.assertEqual(source.retired_receipt, receipt)
+
+    def test_retired_replacement_requires_unchanged_receipt_and_no_unsettled_input(self):
+        source, approved, receipt = self.retired_source_fixture()
+        self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
+        source.retired_receipt = {**receipt, "request_id": "wrong-retirement"}
+        self.assertEqual(self.workspace("actor-a", "changed-retirement", replace_unhealthy=True)["error"]["code"], "RETIRED_SOURCE_UNPROVEN")
+        source.retired_receipt = receipt
+        self.pool._db.execute("INSERT INTO requests(request_id,actor,worker,operation,kind,state,target_id) VALUES ('late-unknown-input','actor-a',?,'click','action','unknown',?)",
+                             (source.id, self.browser.pages[1]["target_id"]))
+        self.assertEqual(self.workspace("actor-a", "unsettled-retirement", replace_unhealthy=True)["error"]["code"], "RETIRED_SOURCE_UNPROVEN")
+        self.assertEqual(self.pool._db.execute("SELECT state FROM requests WHERE request_id='late-unknown-input'").fetchone()[0], "unknown")
+        self.assertEqual(source.backend.gate, "idle")
+
     def test_status_and_pool_status_do_not_connect(self):
         result = self.call("status")
         self.assertTrue(result["ok"], result)
@@ -381,7 +475,7 @@ class BrowserPoolTests(unittest.TestCase):
         self.assertFalse(self.call("list_pages", actor="actor-b")["ok"])
         result = self.call("list_pages", actor="actor-b")
         self.assertFalse(result["ok"], result)
-        self.assertEqual(result["error"]["code"], "POOL_APPROVAL_PENDING")
+        self.assertEqual(result["error"]["code"], "POOL_ACCESS_DENIED")
         self.assertEqual(self.call("status", actor="actor-b")["worker_id"], protected.id)
         self.assertEqual(protected.stop_code, "POLICY_DENIED")
 
@@ -584,7 +678,7 @@ class BrowserPoolTests(unittest.TestCase):
         source.connection = copy.deepcopy(original)
         source.stop_code = "ACCESS_DENIED"
         rejected = self.workspace("actor-a", "canceled-protected-source", replace_unhealthy=True)
-        self.assertEqual(rejected["error"]["code"], "POOL_APPROVAL_PENDING")
+        self.assertEqual(rejected["error"]["code"], "POOL_ACCESS_DENIED")
         self.assertEqual(source.stop_code, "ACCESS_DENIED")
         self.assertEqual(len(self.browser.backends), count)
         self.assertEqual(self.call("pool_status")["worker_id"], source.id)
@@ -727,7 +821,7 @@ class BrowserPoolTests(unittest.TestCase):
         lane.backend.read_failures.append(BrowserError("policy_denied", "fixture"))
         self.assertFalse(self.call("list_pages")["ok"])
         self.call("status")
-        self.assertEqual(self.workspace("actor-b", "blocked-new")["error"]["code"], "POOL_APPROVAL_PENDING")
+        self.assertEqual(self.workspace("actor-b", "blocked-new")["error"]["code"], "POOL_ACCESS_DENIED")
 
     def test_pending_connect_start_is_serialized_broker_wide(self):
         a, b = self.lane("actor-a"), self.lane("actor-b")
@@ -980,7 +1074,7 @@ class BrowserPoolTests(unittest.TestCase):
         self.pool.close()
         self.pool = self.create_pool()
         result = self.workspace("actor-b", "must-not-bypass")
-        self.assertEqual(result["error"]["code"], "POOL_APPROVAL_PENDING")
+        self.assertEqual(result["error"]["code"], "POOL_ACCESS_DENIED")
 
     def test_new_actor_can_use_existing_healthy_lane_while_other_consent_waits(self):
         a, b = self.lane("actor-a"), self.lane("actor-b")
@@ -1026,7 +1120,7 @@ class BrowserPoolTests(unittest.TestCase):
         self.assertEqual(lane.gate_refresh_reason, "same_attempt_connected")
         self.assertEqual(lane.controller._db.execute("SELECT COUNT(*) FROM actions").fetchone()[0], 0)
         self.assertEqual(self.pool._db.execute("SELECT COUNT(*) FROM gates").fetchone()[0], 0)
-        event = json.loads(self.pool._db.execute("SELECT evidence_json FROM gate_events").fetchone()[0])
+        event = json.loads(self.pool._db.execute("SELECT evidence_json FROM gate_events WHERE kind='consent_marker_retired'").fetchone()[0])
         self.assertEqual(event["previous"]["attempt_id"], identity["attempt_id"])
         self.assertFalse(event["authorization_granted"])
 
@@ -1040,7 +1134,7 @@ class BrowserPoolTests(unittest.TestCase):
         self.assertEqual(lane.gate_refresh_reason, "same_attempt_transport_failed")
         self.assertTrue(lane.unhealthy)
         self.assertEqual(self.pool._db.execute("SELECT state FROM requests WHERE request_id='earlier-unknown'").fetchone()[0], "unknown")
-        event = json.loads(self.pool._db.execute("SELECT evidence_json FROM gate_events").fetchone()[0])
+        event = json.loads(self.pool._db.execute("SELECT evidence_json FROM gate_events WHERE kind='consent_marker_retired'").fetchone()[0])
         self.assertFalse(event["actions_reconciled"])
         self.assertEqual(event["terminal_source"], "node_transport_error")
         self.assertTrue(self.workspace("actor-b", "new-after-ended-consent")["ok"])
@@ -1079,7 +1173,7 @@ class BrowserPoolTests(unittest.TestCase):
         self.assertTrue(self.call("pool_status", actor="foreign")["approval_pending"])
         lane.backend.connection_status = status_fn
         self.assertEqual(lane.stop_code, "CONSENT_REQUIRED")
-        self.assertEqual(self.pool._db.execute("SELECT COUNT(*) FROM gate_events").fetchone()[0], 0)
+        self.assertEqual(self.pool._db.execute("SELECT COUNT(*) FROM gate_events WHERE kind='consent_marker_retired'").fetchone()[0], 0)
 
     def test_generic_connection_failure_is_not_proof_the_consent_attempt_ended(self):
         lane = self.pending_lane()

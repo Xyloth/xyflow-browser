@@ -22,6 +22,7 @@ from urllib.parse import urlsplit, urlunsplit
 import uuid
 
 from .errors import BrowserError
+from .recovery import safe_failure_diagnostics
 
 
 MAX_FRAME = 24 * 1024 * 1024
@@ -34,19 +35,11 @@ _GATE_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 
 def _identity_diagnostics(raw):
     """Accept only bounded codes/counts; never forward frame URLs or raw errors."""
-    if not isinstance(raw, dict):
-        return {}
-    result = {}
-    for key in ("phase", "reason"):
-        value = raw.get(key)
-        if isinstance(value, str) and re.fullmatch(r"[a-z0-9_:-]{1,80}", value):
-            result[key] = value
-    for key in ("frame_count", "before_frame_count", "after_frame_count", "frame_coverage_count",
-                "missing_context_count", "url_mismatch_count"):
-        value = raw.get(key)
-        if type(value) is int and 0 <= value <= MAX_SNAPSHOT_NODES:
-            result[key] = value
-    return result
+    allowed = {"phase", "reason", "frame_count", "before_frame_count", "after_frame_count",
+               "frame_coverage_count", "missing_context_count", "url_mismatch_count"}
+    # Failed helper replies do not establish target/document identity. Identity
+    # is attached below only after the successful metadata envelope validates.
+    return {key: value for key, value in safe_failure_diagnostics(raw).items() if key in allowed}
 
 
 def _provenance_error(code, message, *, phase, reason, ambiguous=False):
@@ -1260,7 +1253,11 @@ class GoogleBackend:
                 self._check_url(after[0]["url"])
                 return after[0]
             except BrowserError as error:
-                raise BrowserError(error.code, error.message, ambiguous=True) from None
+                failure = BrowserError(error.code, error.message, ambiguous=True)
+                diagnostics = safe_failure_diagnostics(getattr(error, "diagnostics", None))
+                if diagnostics:
+                    failure.diagnostics = diagnostics
+                raise failure from None
 
     def _document_identity(self, page_id):
         result = self._browser_request("workstation/document_identity", {"pageId": page_id})
@@ -1281,20 +1278,28 @@ class GoogleBackend:
         if result.get("page_id") != page_id or not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity) or \
                 not isinstance(target_identity, str) or not re.fullmatch(r"[0-9a-f]{64}", target_identity):
             raise BrowserError("protocol_error", "The backend document identity is invalid.")
-        self._check_url(result.get("url"))
-        frames = result.get("frames")
-        if not isinstance(frames, list) or not 0 < len(frames) <= MAX_SNAPSHOT_NODES:
-            raise BrowserError("protocol_error", "The document frame identity metadata is invalid.")
-        if self.mode == "enrolled":
-            for frame in frames:
-                try:
-                    frame_origin = origin(frame.get("security_origin"))
-                except (BrowserError, AttributeError):
-                    raise _provenance_error("access_denied", "A frame has an unverified origin; live interaction is unavailable on this page.",
-                                            phase="document_identity", reason="frame_origin_unverified") from None
-                if self.web_scope != "all_http_https" and frame_origin not in self.allowed_origins:
-                    raise _provenance_error("access_denied", "A frame origin is outside the reviewed enrollment scope.",
-                                            phase="document_identity", reason="frame_origin_outside_scope")
+        try:
+            self._check_url(result.get("url"))
+            frames = result.get("frames")
+            if not isinstance(frames, list) or not 0 < len(frames) <= MAX_SNAPSHOT_NODES:
+                raise _provenance_error("protocol_error", "The document frame identity metadata is invalid.",
+                                        phase="document_identity", reason="invalid_frame_identity_metadata")
+            if self.mode == "enrolled":
+                for frame in frames:
+                    try:
+                        frame_origin = origin(frame.get("security_origin"))
+                    except (BrowserError, AttributeError):
+                        raise _provenance_error("frame_identity_unverified", "A frame has an unverified origin; read and input remain unavailable until the complete frame identity is verified.",
+                                                phase="document_identity", reason="frame_origin_unverified") from None
+                    if self.web_scope != "all_http_https" and frame_origin not in self.allowed_origins:
+                        raise _provenance_error("access_denied", "A frame origin is outside the reviewed enrollment scope.",
+                                                phase="document_identity", reason="frame_origin_outside_scope")
+        except BrowserError as error:
+            # Top-level identity was established before local frame/scope
+            # validation failed, even for the first uncached observation.
+            error.diagnostics = {**safe_failure_diagnostics(getattr(error, "diagnostics", None)),
+                                 "target_id": target_identity, "document_id": identity}
+            raise
         return result
 
     def observe(self, page_id):
@@ -1477,6 +1482,9 @@ class GoogleBackend:
             except BrowserError as error:
                 failure = BrowserError(error.code, error.message, ambiguous=True)
                 failure.input_acknowledged = True
+                diagnostics = safe_failure_diagnostics(getattr(error, "diagnostics", None))
+                if diagnostics:
+                    failure.diagnostics = diagnostics
                 raise failure from None
             return {"ok": True, "operation": operation, "page_id": page_id, "url": current["url"], "epoch": self.epoch,
                     "input_dispatched": True, "input_acknowledged": True,

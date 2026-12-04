@@ -4,6 +4,10 @@ Public distribution: **0.5.2**, 29 MCP tools. Created by James Dye. The public s
 
 Start with the [tool catalog](TOOL-CATALOG.md), [validation record](VALIDATION.md), [changelog](CHANGELOG.md), and [development story](docs/DEVELOPMENT-STORY.md).
 
+## Unreleased recovery candidate — December 4, 2026
+
+The `fix/recovery-lifecycle-v2` branch separates local frame-validation failures from connection refusals, retains bounded failure provenance, and adds offline retirement of an already-exited consent requester. See the [candidate notes](docs/RECOVERY-REPAIR-CANDIDATE.md) for behavior and validation scope. This is not a new installed release or a claim that the affected live connection has recovered. The 0.5.2 release pointer remains unchanged.
+
 ## Establish the current state
 
 1. Call `browser_status` before input. Inspect connection state, active leases, unknown actions, running version, and `build.source_matches_startup`.

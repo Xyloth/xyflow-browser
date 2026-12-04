@@ -39,8 +39,11 @@ def fixture_backend():
 
 class DenialProvenanceTests(unittest.TestCase):
     def assert_provenance(self, error, phase, reason, *, ambiguous=False):
-        self.assertEqual(error.code, "access_denied")
-        self.assertEqual(error.diagnostics, {"phase": phase, "reason": reason})
+        self.assertEqual(error.code, "frame_identity_unverified" if reason == "frame_origin_unverified" else "access_denied")
+        expected = {"phase": phase, "reason": reason}
+        if reason in {"frame_origin_unverified", "frame_origin_outside_scope"}:
+            expected.update(target_id="b" * 64, document_id="a" * 64)
+        self.assertEqual(error.diagnostics, expected)
         self.assertEqual(error.ambiguous, ambiguous)
 
     def test_upstream_denials_have_fixed_tokens_without_raw_text(self):
@@ -181,9 +184,9 @@ class DenialProvenanceTests(unittest.TestCase):
             try:
                 result = core.dispatch("observe", {"page_id": 1}, "provenance-fixture")
                 self.assertFalse(result["ok"], result)
-                self.assertEqual(result["error"]["code"], "ACCESS_DENIED")
+                self.assertEqual(result["error"]["code"], "FRAME_IDENTITY_UNVERIFIED")
                 self.assertEqual(result["error"]["diagnostics"], {"phase": "document_identity",
-                                 "reason": "frame_origin_unverified"})
+                                 "reason": "frame_origin_unverified", "target_id": "b" * 64, "document_id": "a" * 64})
                 self.assertFalse(result["error"]["retryable"])
                 self.assertFalse(result["dispatched"])
                 self.assertEqual(result["failure_stage"], "observation")

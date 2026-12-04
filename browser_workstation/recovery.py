@@ -6,6 +6,7 @@ not permission to replay input, approve consent, or replace a connection.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import secrets
 import time
@@ -27,10 +28,49 @@ RECOVERY_CODES = DENIALS | READ_RACES | PENDING_READ | CONNECTION_ERRORS | froze
     "REQUEST_NOT_FOUND", "REQUEST_OWNER_MISMATCH", "REQUEST_CONFLICT", "REPLAY_NOT_ALLOWED", "RECOVERY_RETRY_EXHAUSTED",
     "READ_RETIREMENT_NOT_PERMITTED", "READ_RETIREMENT_CHANGED", "HELPER_RETIREMENT_UNCONFIRMED",
     "CONNECTION_REPAIR_NOT_NEEDED", "CONNECTION_REPAIR_CHANGED", "REPAIR_OUTCOME_UNKNOWN",
-    "HELPER_IDENTITY_CHANGED", "HELPER_RETIREMENT_CHANGED", "HELPER_DRAIN_UNCONFIRMED"})
+    "HELPER_IDENTITY_CHANGED", "HELPER_RETIREMENT_CHANGED", "HELPER_DRAIN_UNCONFIRMED", "FRAME_IDENTITY_UNVERIFIED"})
 OPERATIONS = frozenset({"status", "list_pages", "observe", "screenshot", "acquire", "renew", "release", "open_page",
     "navigate", "click", "fill", "upload", "press_key", "drag", "receipt", "reconcile", "reconcile_closed",
     "pause", "resume", "reconnect", "repair_connection", "recovery_status", "recovery_plan"})
+
+# Fixed vocabulary, not a character-pattern permission to persist arbitrary text.
+# Shared by the backend, initial error response, durable incident and feedback.
+FAILURE_PHASES = frozenset({"document_identity", "frame_identity", "observe", "upstream_error",
+    "enrollment_scope", "transport", "connection_repair", "helper_final_drain", "read_retirement",
+    "late_read_result", "read_drain", "write", "read_wait", "response_wait", "read", "helper_replacement"})
+FAILURE_REASONS = frozenset(code.lower() for code in RECOVERY_CODES) | frozenset({
+    "frame_origin_unverified", "frame_origin_outside_scope", "destination_origin_outside_scope",
+    "helper_identity_access_denied", "upstream_permission_denied", "upstream_authentication_required",
+    "upstream_consent_required", "upstream_dialog_open", "document_changed_during_snapshot",
+    "conflicting_frame_records", "conflicting_execution_contexts", "frame_execution_context_missing",
+    "frame_coverage_changed", "authoritative_frame_identity_changed", "identity_unavailable",
+    "invalid_frame_identity_metadata", "frame_url_mismatch", "response_deadline"})
+
+
+def safe_failure_diagnostics(value):
+    """Small typed evidence only; URLs, messages and arbitrary tokens never pass."""
+    if not isinstance(value, dict):
+        return {}
+    result = {}
+    for key, vocabulary in (("phase", FAILURE_PHASES), ("reason", FAILURE_REASONS)):
+        item = value.get(key)
+        if isinstance(item, str) and item in vocabulary:
+            result[key] = item
+    for key in ("frame_count", "before_frame_count", "after_frame_count", "missing_context_count",
+                "url_mismatch_count", "frame_coverage_count", "retry_after_ms", "pending_read_count",
+                "oldest_pending_ms", "late_responses_drained"):
+        item = value.get(key)
+        maximum = 3600000 if key in {"retry_after_ms", "oldest_pending_ms"} else 10000
+        if type(item) is int and 0 <= item <= maximum:
+            result[key] = item
+    for key in ("transport_preserved", "pending_read", "retry_safe", "owned_helper_exit_verified"):
+        if type(value.get(key)) is bool:
+            result[key] = value[key]
+    for key in ("target_id", "document_id", "read_token"):
+        item = value.get(key)
+        if isinstance(item, str) and re.fullmatch(r"[a-f0-9]{64}", item):
+            result[key] = item
+    return result
 
 
 @dataclass(frozen=True)
@@ -62,6 +102,8 @@ def classify(code: str) -> FailureClass:
         return FailureClass("operation_deadline")
     if code == "PARTIAL_OBSERVATION":
         return FailureClass("observation_coverage")
+    if code == "FRAME_IDENTITY_UNVERIFIED":
+        return FailureClass("frame_identity_validation")
     if code in {"PAGE_MISSING", "PAGE_NOT_FOUND", "TARGET_CLOSED"}:
         return FailureClass("target_closed_or_missing")
     if code in {"STALE_EPOCH", "PAGE_CHANGED", "LEASE_TARGET_CHANGED", "STALE_OBSERVATION", "LEASE_INVALID"}:
@@ -123,7 +165,7 @@ class RecoveryJournal:
             budget_key TEXT PRIMARY KEY, window_start REAL NOT NULL, count INTEGER NOT NULL);
         """)
         columns = {row[1] for row in db.execute("PRAGMA table_info(recovery_incidents)")}
-        for column in ("request_digest", "read_token"):
+        for column in ("request_digest", "read_token", "diagnostics_json"):
             if column not in columns:
                 db.execute(f"ALTER TABLE recovery_incidents ADD COLUMN {column} TEXT")
 
@@ -148,10 +190,14 @@ class RecoveryJournal:
                         "(SELECT incident_id FROM recovery_incidents ORDER BY updated DESC,rowid DESC LIMIT ?)", (self.MAX_INCIDENTS,))
         self.db.execute("DELETE FROM recovery_events WHERE incident_id NOT IN (SELECT incident_id FROM recovery_incidents)")
 
-    def failure(self, client, operation, code, epoch, page_id=None, target_id=None, request_id=None, read_token=None):
+    def failure(self, client, operation, code, epoch, page_id=None, target_id=None, request_id=None, read_token=None, diagnostics=None):
         code = code if code in RECOVERY_CODES else "BACKEND_ERROR"
         operation = operation if operation in OPERATIONS else "unknown"
+        diagnostics = safe_failure_diagnostics(diagnostics)
+        # A failure may establish identity before an observation enters cache.
+        target_id = diagnostics.get("target_id", target_id)
         target_id = target_id if isinstance(target_id, str) and re.fullmatch(r"[a-f0-9]{64}", target_id) else None
+        encoded = json.dumps(diagnostics, sort_keys=True, separators=(",", ":")) if diagnostics else None
         scope = self.scope(epoch, page_id, target_id)
         now = self.clock()
         category = classify(code).category
@@ -160,17 +206,17 @@ class RecoveryJournal:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             row = self.db.execute("SELECT * FROM recovery_incidents WHERE client_id=? AND scope_digest=? "
-                                  "AND operation=? AND category=? AND request_digest IS ? AND read_token IS ? AND state IN ('open','exhausted') AND updated>=? "
+                                  "AND operation=? AND category=? AND error_code=? AND diagnostics_json IS ? AND request_digest IS ? AND read_token IS ? AND state IN ('open','exhausted') AND updated>=? "
                                   "ORDER BY updated DESC,rowid DESC LIMIT 1",
-                                  (client, scope, operation, category, request_digest, read_token, now - self.WINDOW_SECONDS)).fetchone()
+                                  (client, scope, operation, category, code, encoded, request_digest, read_token, now - self.WINDOW_SECONDS)).fetchone()
             incident = row["incident_id"] if row else secrets.token_hex(12)
             if row:
                 self.db.execute("UPDATE recovery_incidents SET error_code=?,updated=?,failures=failures+1 WHERE incident_id=?",
                                 (code, now, incident))
             else:
                 self.db.execute("INSERT INTO recovery_incidents(incident_id,client_id,scope_digest,page_id,target_id,epoch_digest,"
-                                "operation,category,error_code,state,created,updated,release,request_digest,read_token) VALUES(?,?,?,?,?,?,?,?,?,'open',?,?,?,?,?)",
-                                (incident, client, scope, page_id, target_id, digest(str(epoch)), operation, category, code, now, now, self.release, request_digest, read_token))
+                                "operation,category,error_code,state,created,updated,release,request_digest,read_token,diagnostics_json) VALUES(?,?,?,?,?,?,?,?,?,'open',?,?,?,?,?,?)",
+                                (incident, client, scope, page_id, target_id, digest(str(epoch)), operation, category, code, now, now, self.release, request_digest, read_token, encoded))
             self._event(incident, "failure", code)
             self._prune(client)
             self.db.execute("COMMIT")
@@ -233,7 +279,7 @@ class RecoveryJournal:
     def resolve_reads(self, client, operation, epoch, page_id=None, target_id=None):
         scope = self.scope(epoch, page_id, target_id)
         rows = self.db.execute("SELECT incident_id FROM recovery_incidents WHERE client_id=? AND scope_digest=? AND operation=? "
-                               "AND category IN ('observation_race','connection_failure','read_pending') AND state IN ('open','exhausted')",
+                               "AND category IN ('observation_race','connection_failure','read_pending','frame_identity_validation') AND state IN ('open','exhausted')",
                                (client, scope, operation)).fetchall()
         for row in rows:
             self.db.execute("UPDATE recovery_incidents SET state='resolved',resolution='fresh_read_succeeded',updated=? WHERE incident_id=?",
@@ -288,8 +334,16 @@ class RecoveryJournal:
         return [dict(row) for row in self.db.execute(query, (*args, limit))]
 
     def public(self, row):
-        return {key: row[key] for key in ("incident_id", "page_id", "target_id", "operation", "category", "error_code",
-                                        "state", "created", "updated", "failures", "automatic_retries", "resolution", "release", "read_token")}
+        result = {key: row[key] for key in ("incident_id", "page_id", "target_id", "operation", "category", "error_code",
+                                         "state", "created", "updated", "failures", "automatic_retries", "resolution", "release", "read_token")}
+        # Old databases have no provenance; do not infer or relabel historical failures.
+        raw = row.get("diagnostics_json")
+        try:
+            diagnostics = safe_failure_diagnostics(json.loads(raw)) if isinstance(raw, str) and len(raw) <= 4096 else {}
+        except (ValueError, TypeError):
+            diagnostics = {}
+        result["diagnostics"] = diagnostics
+        return result
 
 
 def plan(incident, *, epoch, fences, budget, connection=None):
@@ -390,6 +444,10 @@ def plan(incident, *, epoch, fences, budget, connection=None):
     elif failure.category == "observation_coverage":
         result.update(state="partial_observation", next_action=action("inspect_missing_frame_with_supported_view", reason="Usable evidence is present but one or more document roots are missing. Inspect bounded coverage and use a supported screenshot or desktop view; do not blindly reload, relaunch or submit."),
                       follow_up="Frame-root coverage does not prove visibility or complete textbook/editor content. Preserve the user's current page and input.")
+    elif failure.category == "frame_identity_validation":
+        result.update(state="frame_identity_unverified", next_action=action("inspect_frame_identity_evidence", "browser_recovery_status", params,
+                      "Local frame identity validation did not establish an allowed origin. No page read or input is permitted until a fresh complete identity check succeeds; do not skip the failing frame."),
+                      follow_up="This is not an upstream access denial. Keep the current target and connection; inspect the recorded phase and reason. A newly verified observation may resolve this incident without erasing its evidence.")
     elif failure.category == "shared_lease" or fences.get("other_lease"):
         result.update(state="awaiting_lease_owner", next_action=action("wait_for_lease_release", "browser_status"),
                       follow_up="Do not steal the lease, reconnect, or replace the controller. Independent reads are permitted.")

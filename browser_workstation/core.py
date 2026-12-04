@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from .errors import BrowserError
 from . import __version__
-from .recovery import RecoveryJournal, RECOVERY_CODES, READ_RACES, digest as recovery_digest, plan as recovery_plan, classify as classify_failure
+from .recovery import RecoveryJournal, RECOVERY_CODES, READ_RACES, digest as recovery_digest, plan as recovery_plan, classify as classify_failure, safe_failure_diagnostics
 
 
 class CoreError(Exception):
@@ -408,7 +408,7 @@ class Controller:
                 return observation.get("target_id")
         return None
 
-    def _record_failure(self, code, *, observed_target=None, read_token=None):
+    def _record_failure(self, code, *, observed_target=None, read_token=None, diagnostics=None):
         context = self._call_context
         if not context or self._recovery_fault:
             return None
@@ -417,7 +417,8 @@ class Controller:
             page_id = None
         try:
             incident = self._recovery.failure(context["client"], context["method"], code, self._epoch,
-                                              page_id, observed_target or self._known_target(context["client"], page_id), context["params"].get("request_id"), read_token)
+                                              page_id, observed_target or self._known_target(context["client"], page_id), context["params"].get("request_id"), read_token,
+                                              diagnostics=diagnostics)
             if incident["incident_id"] not in context["incidents"]:
                 context["incidents"].append(incident["incident_id"])
             return incident
@@ -458,7 +459,8 @@ class Controller:
         try:
             if not result.get("ok"):
                 code = result.get("error", {}).get("code") or result.get("receipt", {}).get("error_code") or "BACKEND_ERROR"
-                incident = self._record_failure(code, read_token=result.get("error", {}).get("diagnostics", {}).get("read_token"))
+                diagnostics = self._safe_diagnostics(result.get("error", {}).get("diagnostics"))
+                incident = self._record_failure(code, read_token=diagnostics.get("read_token"), diagnostics=diagnostics)
                 if incident:
                     result["recovery"] = self._incident_plan(context["client"], incident)
                     result["recovery"]["automatic_read_retries_this_call"] = context["automatic_read_retries"]
@@ -483,7 +485,7 @@ class Controller:
                                           "incident_ids": context["incidents"], "resolved_read_incidents": resolved,
                                           "prior_action_outcome": "not_inferred", "automatic_replay_allowed": False}
             elif result.get("observation_error"):
-                incident = self._record_failure(result["observation_error"]["code"])
+                incident = self._record_failure(result["observation_error"]["code"], diagnostics=result["observation_error"].get("diagnostics"))
                 if incident:
                     result["recovery"] = self._incident_plan(context["client"], incident)
             if result.get("ok") and context["method"] == "observe":
@@ -531,25 +533,7 @@ class Controller:
 
     @staticmethod
     def _safe_diagnostics(value):
-        if not isinstance(value, dict):
-            return {}
-        result = {}
-        for key in ("reason", "phase"):
-            item = value.get(key)
-            if isinstance(item, str) and re.fullmatch(r"[a-z0-9_:-]{1,96}", item):
-                result[key] = item
-        for key in ("frame_count", "before_frame_count", "after_frame_count", "missing_context_count", "url_mismatch_count", "frame_coverage_count", "retry_after_ms", "pending_read_count", "oldest_pending_ms", "late_responses_drained"):
-            item = value.get(key)
-            maximum = 3600000 if key in {"retry_after_ms", "oldest_pending_ms"} else 10000
-            if type(item) is int and 0 <= item <= maximum:
-                result[key] = item
-        for key in ("transport_preserved", "pending_read", "retry_safe", "owned_helper_exit_verified"):
-            if type(value.get(key)) is bool:
-                result[key] = value[key]
-        read_token = value.get("read_token")
-        if isinstance(read_token, str) and re.fullmatch(r"[a-f0-9]{64}", read_token):
-            result["read_token"] = read_token
-        return result
+        return safe_failure_diagnostics(value)
 
     @staticmethod
     def _safe_coverage(value):
@@ -941,12 +925,12 @@ class Controller:
                 code = self._backend_code(exc)
                 if code not in READ_RACES or attempt >= max_attempts - 1:
                     raise
-                if (target_bound and self._epoch != initial_epoch) or not self._reserve_read_retry(code):
+                if (target_bound and self._epoch != initial_epoch) or not self._reserve_read_retry(code, getattr(exc, "diagnostics", None)):
                     raise
         raise CoreError("BACKEND_ERROR", "The read could not be completed.")
 
-    def _reserve_read_retry(self, code):
-        incident = self._record_failure(code)
+    def _reserve_read_retry(self, code, diagnostics=None):
+        incident = self._record_failure(code, diagnostics=diagnostics)
         if not incident:
             return False
         try:
@@ -1381,7 +1365,7 @@ class Controller:
                 if self._epoch != initial_epoch:
                     raise CoreError("STALE_EPOCH", "The transport changed after input. Relist targets; do not repeat input.", ambiguous=True) from None
                 code = self._backend_code(error)
-                if attempt == 2 or code not in READ_RACES or not self._reserve_read_retry(code):
+                if attempt == 2 or code not in READ_RACES or not self._reserve_read_retry(code, getattr(error, "diagnostics", None)):
                     raise
         raise CoreError("POST_ACTION_OBSERVATION_UNAVAILABLE", "A stable destination observation is unavailable.", ambiguous=True)
 
@@ -1478,6 +1462,9 @@ class Controller:
                     # not a failed input and never warrants clicking again.
                     if not expected and code in {"STALE_SNAPSHOT", "STALE_ELEMENT", "POST_ACTION_OBSERVATION_UNAVAILABLE"}:
                         response["observation_error"] = {"code": code, "next_action": "observe_only"}
+                        diagnostics = self._safe_diagnostics(getattr(observation_error, "diagnostics", None))
+                        if diagnostics:
+                            response["observation_error"]["diagnostics"] = diagnostics
                     else:
                         raise
                 if after is not None:
@@ -1498,10 +1485,14 @@ class Controller:
             ambiguous = bool(getattr(exc, "ambiguous", False)) or execution_returned or input_acknowledged
             state = "unknown" if ambiguous else "failed"
             finish_failure(state, code)
-            return {**self._error(code, "The mutation was not automatically retried. Inspect its receipt before deciding what to do next.", False, ambiguous),
+            response = {**self._error(code, "The mutation was not automatically retried. Inspect its receipt before deciding what to do next.", False, ambiguous),
                     "receipt": self._receipt_by_id(request_id), "dispatched": True,
                     "input_acknowledged": input_acknowledged, "automatic_replay_allowed": False,
                     "failure_stage": "post_action_observation" if input_acknowledged else "dispatch"}
+            diagnostics = self._safe_diagnostics(getattr(exc, "diagnostics", None))
+            if diagnostics:
+                response["error"]["diagnostics"] = diagnostics
+            return response
         except CoreError as exc:
             # The browser may already have acted. A failed durable completion
             # must not be converted into a definite failure or another attempt.
