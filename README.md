@@ -86,7 +86,7 @@ Preserved releases were imported into Git as **retrospective, sanitized snapshot
 - Leases coordinate XyFlow clients; they cannot fence a person or unrelated automation changing the page.
 - The desktop wrapper cannot currently prove native-input settlement after its issuing runtime disappears.
 - Windows sign-in, PC power recovery, MFA, password-vault operations, and security-control bypasses are outside this controller.
-- Native runtime access is optional and host-dependent. Live uploads require explicitly enrolled file roots.
+- Native runtime access is optional and host-dependent. Uploads support owner-selected files from any local folder, optional enrolled-folder restrictions, or disabled mode. See [upload settings](docs/UPLOAD-SETTINGS.md).
 - This is a personal project with local deployment experience, not a claim of enterprise adoption or a service-level agreement.
 
 See [security and supported boundaries](SECURITY.md), [the tool catalog](TOOL-CATALOG.md), and [contribution guidance](CONTRIBUTING.md).

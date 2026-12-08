@@ -904,7 +904,7 @@ class Controller:
                     raise CoreError("INVALID_ARGUMENT", "Drag source and destination must be different elements.")
             else:
                 args = {"uid": self._resolve(fresh, p["target"], observation.get("targets"))}
-            if method in {"press_key", "drag"} or (p.get("expect") or {}).get("tab_closed"):
+            if method in {"press_key", "drag", "upload"} or (p.get("expect") or {}).get("tab_closed"):
                 args.update(expected_target_id=fresh.get("target_id"), expected_document_id=fresh.get("document_id"))
             if (p.get("expect") or {}).get("tab_closed"):
                 args["expect_tab_closed"] = True

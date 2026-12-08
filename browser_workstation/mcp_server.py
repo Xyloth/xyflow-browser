@@ -278,7 +278,7 @@ def create_server(client=None) -> FastMCP:
     def browser_upload(page_id: PageId, target: Target, file_path: Annotated[str, Field(min_length=1,max_length=32768)],
                        lease_token: ShortId, expected_epoch: ShortId, observation_token: ShortId,
                        request_id: RequestId, expect: Expectation | None = None) -> dict:
-        """Upload an explicitly authorized file within enrolled roots to an exact field; an optional uid must come from this observation_token."""
+        """Upload an explicitly authorized local file to an observed field or chooser button. Owner-selected-file mode needs no folder enrollment; legacy folder mode uses enrolled roots. Inspect current status upload settings. An optional uid must come from this observation_token."""
         return mutation("upload",page_id,lease_token,expected_epoch,observation_token,request_id,target=target.model_dump(exclude_none=True),file_path=file_path,expect=expect)
 
     @server.tool(annotations=read)

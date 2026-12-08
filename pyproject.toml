@@ -1,6 +1,6 @@
 [project]
 name = "xyflow-browser-workstation"
-version = "0.5.3"
+version = "0.5.4"
 requires-python = ">=3.12"
 dependencies = ["mcp==1.28.1", "pywin32==312; sys_platform == 'win32'"]
 

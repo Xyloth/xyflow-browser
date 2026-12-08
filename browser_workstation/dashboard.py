@@ -6,14 +6,16 @@ import queue
 import threading
 import uuid
 import time
+from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
 from .ipc import PipeClient
 
 class Dashboard:
-    def __init__(self, root, pipe=None):
+    def __init__(self, root, pipe=None, config=None):
         self.root = root
         self.pipe = pipe
+        self.config = Path(config) if config is not None else Path(__file__).resolve().parents[1] / 'state' / 'enrollment' / 'broker.json'
         self.client_id = 'dashboard-' + uuid.uuid4().hex
         self.updates = queue.Queue()
         self.busy = False
@@ -38,10 +40,17 @@ class Dashboard:
         buttons = ttk.Frame(frame); buttons.pack(fill='x')
         for label,method in [('Refresh','status'),('Pause actions','pause'),('Resume actions','resume'),('Reconnect transport','reconnect')]:
             ttk.Button(buttons,text=label,command=lambda m=method:self.request(m)).pack(side='left',padx=(0,8))
+        ttk.Button(frame,text='Upload settings',command=self.open_upload_settings).pack(anchor='w',pady=(8,0))
         self.note = tk.StringVar(value='Status checks do not start browser connections or approval prompts.')
         ttk.Label(frame,textvariable=self.note,wraplength=690).pack(anchor='w',pady=(14,0))
         root.after(100,self.poll)
         self.request('status')
+    def open_upload_settings(self):
+        from .upload_access import UploadPolicyError, show_gui
+        try:
+            show_gui(self.config, parent=self.root)
+        except (UploadPolicyError, OSError) as error:
+            self.note.set(error.message if isinstance(error, UploadPolicyError) else 'Upload settings could not be opened. No browser connection was changed.')
     def request(self,method):
         if self.busy:return
         self.busy=True
@@ -85,6 +94,6 @@ class Dashboard:
         self.root.after(250,self.poll)
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--pipe');args=parser.parse_args()
-    root=tk.Tk();Dashboard(root,args.pipe);root.mainloop()
+    parser=argparse.ArgumentParser();parser.add_argument('--pipe');parser.add_argument('--config',type=Path);args=parser.parse_args()
+    root=tk.Tk();Dashboard(root,args.pipe,args.config);root.mainloop()
 if __name__=='__main__':main()

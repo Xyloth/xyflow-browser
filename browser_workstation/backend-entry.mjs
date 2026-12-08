@@ -6,16 +6,27 @@
  */
 import '../node_modules/chrome-devtools-mcp/out/Default/gen/src/utils/polyfill.js';
 import {createHash} from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import {BrowserManager} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/BrowserManager.js';
 import {McpServer} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/index.js';
 import {McpContext} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/McpContext.js';
 import {ToolHandler} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/ToolHandler.js';
-import {pressKey, drag} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/tools/input.js';
+import {pressKey, drag, uploadFile} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/tools/input.js';
+import {createTools} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/tools/tools.js';
 import {ConfigParser} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/config/ConfigParser.js';
+import {ServerConfig} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/config/ServerConfig.js';
 import {StdioServerTransport, zod} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/third_party/index.js';
 import {VERSION} from '../node_modules/chrome-devtools-mcp/out/Default/gen/src/version.js';
 
 if (VERSION !== '1.13.0') throw new Error('Pinned backend version mismatch');
+// This private launch argument binds the helper to the local owner's setting.
+// No browser page or upload RPC can choose a different policy file.
+const uploadPolicyArguments = process.argv.slice(2).filter(value => value.startsWith('--xyflow-upload-policy='));
+if (uploadPolicyArguments.length > 1) throw new Error('Duplicate upload setting path');
+const uploadPolicyPath = uploadPolicyArguments[0]?.slice('--xyflow-upload-policy='.length) ?? null;
+if (uploadPolicyPath !== null && !path.isAbsolute(uploadPolicyPath)) throw new Error('Upload setting path must be absolute');
+process.argv = process.argv.filter((value, index) => index < 2 || !value.startsWith('--xyflow-upload-policy='));
 const config = new ConfigParser(VERSION).parseConfig();
 if (!config.resolved.experimentalStructuredContent || config.resolved.usageStatistics ||
     config.resolved.javascriptEvaluation || config.resolved.performanceCrux) {
@@ -592,6 +603,242 @@ const identitySchema = {
   expectedTargetId: zod.string().regex(/^[0-9a-f]{64}$/),
   expectedDocumentId: zod.string().regex(/^[0-9a-f]{64}$/),
 };
+// BEGIN SELECTED_UPLOAD_SCOPE
+class SelectedUploadError extends Error {
+  constructor(code) { super('Selected upload stopped before input'); this.code = code; }
+}
+const selectedUploadFailure = () => ({isError: true, content: [{type: 'text', text: 'Selected file upload did not complete.'}]});
+
+async function readOwnerUploadPolicy(policyFile) {
+  const invalid = () => { throw new SelectedUploadError('upload_settings_invalid'); };
+  if (policyFile === null) return {mode: 'enrolled_roots', revision: 'legacy', owner_reviewed: false};
+  let handle, raw;
+  try {
+    handle = await fs.open(policyFile, 'r');
+    raw = Buffer.alloc(4097);
+    const {bytesRead} = await handle.read(raw, 0, raw.length, 0);
+    if (bytesRead > 4096) invalid();
+    raw = raw.subarray(0, bytesRead);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return {mode: 'enrolled_roots', revision: 'legacy', owner_reviewed: false};
+    invalid();
+  } finally { if (handle) await handle.close(); }
+  try {
+    const text = new TextDecoder('utf-8', {fatal: true}).decode(raw).replace(/^\uFEFF/, '');
+    const value = JSON.parse(text);
+    const fields = ['schema_version', 'mode', 'owner_reviewed', 'revision', 'updated_at'];
+    // Every accepted field is a scalar. Counting decoded key tokens also rejects
+    // duplicate/escaped-duplicate names, which JSON.parse alone would discard.
+    const keys = [...text.matchAll(/("(?:[^"\\]|\\.)*")\s*:/g)].map(match => JSON.parse(match[1]));
+    if (!value || Array.isArray(value) || typeof value !== 'object' ||
+        keys.length !== fields.length || new Set(keys).size !== fields.length ||
+        !fields.every(field => keys.includes(field)) || Object.keys(value).length !== fields.length ||
+        value.schema_version !== 1 || !Number.isInteger(value.schema_version) ||
+        !['enrolled_roots', 'selected_local_files', 'disabled'].includes(value.mode) ||
+        value.owner_reviewed !== true || typeof value.revision !== 'string' ||
+        !/^[a-f0-9]{32}$/.test(value.revision) || typeof value.updated_at !== 'number' ||
+        !Number.isFinite(value.updated_at) || value.updated_at < 0) invalid();
+    return value;
+  } catch { invalid(); }
+}
+
+function normalLocalUploadPath(value) {
+  if (typeof value !== 'string' || !value || value.length > 32767 || /[\x00-\x1f]/.test(value) ||
+      /^(?:\\\\|\/\/|\\\?\?\\|\\Device\\)/.test(value) ||
+      /^[a-z][a-z0-9+.-]*:\/\//i.test(value) || /^file:/i.test(value) || !path.isAbsolute(value)) {
+    throw new SelectedUploadError('upload_path_unsupported');
+  }
+  if (process.platform === 'win32') {
+    const parts = value.slice(3).split(/[\\/]/);
+    if (!/^[a-z]:[\\/]/i.test(value) || value.slice(2).includes(':') || /[*?<>|"]/.test(value) ||
+        parts.some(part => part && (/[. ]$/.test(part) || /^(?:CON|PRN|AUX|NUL|CLOCK\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?$/i.test(part)))) {
+      throw new SelectedUploadError('upload_path_unsupported');
+    }
+  }
+  return value;
+}
+
+async function inspectSelectedUploadFile(filePath) {
+  normalLocalUploadPath(filePath);
+  try {
+    const canonical = normalLocalUploadPath(await fs.realpath(filePath));
+    const info = await fs.stat(canonical, {bigint: true});
+    if (!info.isFile()) throw new SelectedUploadError('upload_path_unsupported');
+    return {canonical, identity: [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String).join(':')};
+  } catch (error) {
+    if (error instanceof SelectedUploadError) throw error;
+    throw new SelectedUploadError('upload_file_unavailable');
+  }
+}
+
+class SelectedUploadCoordinator {
+  constructor({policyFile, readPolicy, inspectFile, makeConfig, applyConfig}) {
+    Object.assign(this, {policyFile, readPolicy, inspectFile, makeConfig, applyConfig});
+    this.tail = Promise.resolve(); this.scopeBroken = false;
+  }
+  run(params, dispatch, signal) {
+    // Keep the grant until the actual upstream handler settles. A caller that
+    // stops waiting cannot release the grant or begin a second upload early.
+    const pending = this.tail.then(() => this.perform(params, dispatch, signal));
+    this.tail = pending.then(() => {}, () => {});
+    return pending;
+  }
+  async perform(params, dispatch, signal) {
+    const state = {input_started: false, error_code: null};
+    let result = selectedUploadFailure(), restoreConfig, grantAttempted = false;
+    let scopeRestored = !this.scopeBroken;
+    if (this.scopeBroken) return {result, ...state, scope_restored: false};
+    const requireActive = () => {
+      if (signal?.aborted) throw new SelectedUploadError('operation_canceled');
+    };
+    const requirePolicy = async () => {
+      requireActive();
+      const policy = await this.readPolicy(this.policyFile);
+      if (policy.mode === 'disabled') throw new SelectedUploadError('upload_disabled');
+      if (policy.mode !== 'selected_local_files' || policy.owner_reviewed !== true || policy.revision !== params.policyRevision) {
+        throw new SelectedUploadError('upload_mode_changed');
+      }
+    };
+    try {
+      await requirePolicy();
+      const file = await this.inspectFile(params.filePath);
+      const beforeInput = async () => {
+        await requirePolicy();
+        const current = await this.inspectFile(params.filePath);
+        if (current.canonical !== file.canonical || current.identity !== file.identity) {
+          throw new SelectedUploadError('upload_file_changed');
+        }
+        requireActive();
+      };
+      // applyConfig takes the upstream task-runner pause. Both calls must stay
+      // OUTSIDE the page/context queue acquired by ToolHandler.handle().
+      restoreConfig = this.makeConfig();
+      const grantedConfig = this.makeConfig(file.canonical);
+      grantAttempted = true;
+      await this.applyConfig(grantedConfig);
+      result = await dispatch(file.canonical, state, beforeInput);
+    } catch (error) {
+      if (!state.input_started) state.error_code = error instanceof SelectedUploadError ? error.code : 'upload_scope_failed';
+      result = selectedUploadFailure();
+    } finally {
+      if (grantAttempted) {
+        try { await this.applyConfig(restoreConfig); }
+        catch { scopeRestored = false; this.scopeBroken = true; }
+      }
+    }
+    return {result, ...state, scope_restored: scopeRestored};
+  }
+}
+
+class UploadScopeTransport {
+  constructor(inner, scope, settleCancelled = async () => {}) {
+    this.inner = inner; this.scope = scope; this.settleCancelled = settleCancelled;
+    this.queue = []; this.active = null; this.closed = false;
+    inner.onmessage = (message, extra) => this.receive(message, extra);
+    inner.onerror = error => this.onerror?.(error);
+    inner.onclose = () => { this.closed = true; this.queue = []; this.onclose?.(); };
+  }
+  receive(message, extra) {
+    if (message.method === 'notifications/cancelled') {
+      const id = message.params?.requestId;
+      const queued = this.queue.findIndex(item => item.message.id === id);
+      if (queued >= 0) { this.queue.splice(queued, 1); return; }
+      if (this.active?.message.id === id && !this.active.cancelled) {
+        const cancelled = this.active;
+        cancelled.cancelled = true;
+        this.onmessage?.(message, extra);
+        // The SDK suppresses a canceled request's response. Wait for handler
+        // admission, selected scope settlement and the upstream queue barrier
+        // instead of waiting forever for that deliberately absent response.
+        cancelled.settlement = new Promise(resolve => setImmediate(resolve)).then(async () => {
+          await this.scope.tail;
+          await this.settleCancelled(cancelled.message);
+        }).catch(() => { this.scope.scopeBroken = true; }).then(() => {
+          if (this.active === cancelled) { this.active = null; this.drain(); }
+        });
+        return;
+      }
+    }
+    // Preserve the real upstream protocol/tool handler, including its schema,
+    // enabled checks and cancellation. Only serialize file-capable requests.
+    // Status, cancellation and replies to helper-originated requests pass through.
+    if (['tools/call', 'workstation/selected_upload'].includes(message.method) &&
+        (typeof message.id === 'number' || typeof message.id === 'string')) {
+      if (this.queue.length >= 128) {
+        void this.inner.send({jsonrpc: '2.0', id: message.id, error: {code: -32603, message: 'Upload scope queue is full; no input was dispatched.'}}).catch(error => this.onerror?.(error));
+        return;
+      }
+      this.queue.push({message, extra}); this.drain();
+    } else this.onmessage?.(message, extra);
+  }
+  drain() {
+    if (this.active || this.closed || !this.queue.length) return;
+    this.active = this.queue.shift();
+    if (this.scope.scopeBroken && this.active.message.method === 'tools/call') {
+      void this.send({jsonrpc: '2.0', id: this.active.message.id,
+        error: {code: -32603, message: 'Upload scope restoration failed; helper recovery is required.'}}).catch(error => this.onerror?.(error));
+      return;
+    }
+    this.onmessage?.(this.active.message, this.active.extra);
+  }
+  async send(message, options) {
+    await this.inner.send(message, options);
+    if (this.active && message.method === undefined && message.id === this.active.message.id &&
+        ('result' in message || 'error' in message)) {
+      const completing = this.active;
+      // Even a protocol-level cancellation response must not expose the
+      // temporary grant while the selected handler is still settling.
+      await this.scope.tail;
+      if (completing.settlement) await completing.settlement;
+      if (this.active === completing) { this.active = null; this.drain(); }
+    }
+  }
+  start() { return this.inner.start(); }
+  async close() { this.closed = true; this.queue = []; await this.inner.close(); }
+  get sessionId() { return this.inner.sessionId; }
+}
+// END SELECTED_UPLOAD_SCOPE
+
+const selectedUploadCoordinator = new SelectedUploadCoordinator({
+  policyFile: uploadPolicyPath, readPolicy: readOwnerUploadPolicy, inspectFile: inspectSelectedUploadFile,
+  makeConfig: exactFile => {
+    const cliArgs = {...config.cliArgs};
+    if (exactFile !== undefined) cliArgs.filesystemRoot = [...(config.resolved.filesystemRoot ?? []), exactFile];
+    return ServerConfig.create({cliArgs, fileArgs: {...config.fileArgs}, configPath: config.configPath,
+      suppressUsageStatisticsNotice: true});
+  },
+  applyConfig: next => server.applyConfig(next),
+});
+
+server.server.server.setRequestHandler('workstation/selected_upload', {
+  params: zod.object({pageId: zod.number().int().positive(), uid: zod.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/),
+    filePath: zod.string().min(1).max(32767), policyRevision: zod.string().regex(/^[a-f0-9]{32}$/), ...identitySchema}).strict(),
+  result: zod.object({result: zod.object({}).passthrough(), input_started: zod.boolean(),
+    scope_restored: zod.boolean(), error_code: zod.string().nullable()}).strict(),
+}, (params, rpcContext) => selectedUploadCoordinator.run(params, async (canonicalFile, state, beforeInput) => {
+  const original = uploadFile(config.resolved);
+  const guarded = {...original, schema: {...original.schema, ...identitySchema},
+    handler: async (request, response, ctx) => {
+      try {
+        const identity = await documentIdentity({pageId: params.pageId}, request.page);
+        if (!identity.ok || identity.target_id !== params.expectedTargetId || identity.document_id !== params.expectedDocumentId) {
+          throw new SelectedUploadError(identity.ok ? 'stale_snapshot' : identity.error);
+        }
+        await beforeInput();
+      } catch (error) {
+        state.error_code = error instanceof SelectedUploadError ? error.code : 'identity_unavailable';
+        throw new Error('Selected upload stopped before dispatch');
+      }
+      state.input_started = true;
+      await original.handler(request, response, ctx);
+    },
+  };
+  const handler = new ToolHandler(guarded, config, async () => context,
+    () => browserManager.abandonPendingAttempt());
+  return await handler.handle({pageId: params.pageId, uid: params.uid, filePaths: [canonicalFile],
+    expectedTargetId: params.expectedTargetId, expectedDocumentId: params.expectedDocumentId, includeSnapshot: false});
+}, rpcContext.mcpReq.signal));
+
 // Run the additional fence INSIDE the upstream page queue and after its normal
 // enabled/schema/dialog/access checks. Calling server.callTool after an outside
 // preflight would leave its queue wait unfenced. No vendor handler is patched.
@@ -661,4 +908,15 @@ process.stdin.on('end', () => { void shutdown(); });
 process.stdin.on('close', () => { void shutdown(); });
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => { void shutdown(); });
 process.on('unhandledRejection', () => { process.exit(1); });
-await server.connect(new StdioServerTransport());
+const unqueuedToolNames = new Set(createTools(config.resolved).filter(tool => tool.concurrency === 'none').map(tool => tool.name));
+await server.connect(new UploadScopeTransport(new StdioServerTransport(), selectedUploadCoordinator, async request => {
+  if (request.method === 'tools/call' && unqueuedToolNames.has(request.params?.name)) {
+    // These vendor analysis tools are not exposed by XyFlow. Cancellation of
+    // unqueued work cannot establish file-scope settlement through TaskRunner.
+    // Retire this helper instead of admitting a selected grant concurrently.
+    throw new Error('Canceled unqueued helper work requires explicit recovery');
+  }
+  const guard = await context.taskQueue.scheduleTask();
+  try { /* A parent queue guard waits for retained page executions to settle. */ }
+  finally { guard[Symbol.dispose](); }
+}));

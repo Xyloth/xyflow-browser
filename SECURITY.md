@@ -7,7 +7,7 @@ XyFlow is a local controller for authorized ordinary browser workflows. Its coor
 ## Design boundaries
 
 - The production control path uses a current-user Windows named pipe with remote-client rejection, not a public TCP listener.
-- Browser enrollment records an explicitly selected website scope. File uploads require separately enrolled local roots.
+- Browser enrollment records an explicitly selected website scope. Separate owner upload settings select chosen-local-file access, enrolled-folder restrictions, or disabled mode. Chosen-file access grants the pinned backend the exact canonical file for that upload; it does not enable unrestricted filesystem access or bypass destination checks.
 - Chrome may require its normal consent prompt when its connection is replaced.
 - The exposed browser tools do not offer generic page JavaScript execution, shell execution, cookie export, or password-vault operations.
 - The optional native wrapper receives its runtime from the host and preserves that runtime's access and policy stops.

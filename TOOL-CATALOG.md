@@ -1,4 +1,4 @@
-# XyFlow Browser — 29-tool 0.5.3 catalog
+# XyFlow Browser — 29-tool 0.5.4 catalog
 
 POOL_APPROVAL_PENDING means a current attempt is waiting for Chrome Allow. CONNECTION_STARTING reports a connection in progress. An explicit connection refusal reports the connection's own error. A page refusal is returned for that operation. Historical gate events remain inspectable without blocking allocation.
 
@@ -33,7 +33,7 @@ Start with [UPDATES.md](UPDATES.md) and [CURRENT-RELEASE.json](CURRENT-RELEASE.j
 | `browser_press_key` | Send one supported key/chord to the current page focus with the same lease, identity fences and receipt as other mutations. |
 | `browser_drag` | Drag exact accessible `source` onto exact `target`, optionally disambiguated by their observed UIDs and resolved in the same fresh document. |
 | `browser_fill` | Fill an authorized ordinary web field; typed values are not written to the broker journal. This is not password-vault access. |
-| `browser_upload` | Select an explicitly authorized local file from an enrolled file root. No live file roots are currently enrolled. |
+| `browser_upload` | Upload the explicitly selected local file to an observed input or chooser button. With owner-selected-file mode, its folder needs no separate enrollment. Optional enrolled-folder and disabled modes remain available; inspect current status and [upload settings](docs/UPLOAD-SETTINGS.md). |
 | `browser_screenshot` | Capture a browser page, not the Windows desktop. |
 | `browser_acquire` | Obtain an exclusive lease for 1–120 seconds (default 60); return remaining expiry. |
 | `browser_renew` | Extend this actor's exact live lease for 1–120 seconds from now. Cannot steal another actor's lease, revive an expired lease or renew an observation. |

@@ -4,6 +4,19 @@ XyFlow distinguishes simulated backend tests, disposable real-Chrome tests,
 optional host-dependent desktop interaction, and a user's live installation.
 None is silently substituted for another.
 
+## Source validation 0.5.4 — December 8, 2026
+
+The frozen Windows suite passed **944 Python tests with zero skips**, including eight new disposable-Chrome upload cases. A final additional regression against the pinned upstream filesystem validator passed separately after it was added during the full run. The production source fingerprint was unchanged. **43 native-wrapper fixtures passed** with no desktop input. None of these tests used a signed-in user profile or made model API calls.
+
+- [Full Python result](evidence/public-0.5.4-python-validation.json)
+- [Additional upstream validator regression](evidence/public-0.5.4-validator-validation.json)
+- [Native fixture result](evidence/public-0.5.4-native-validation.json)
+- [Source release receipt](evidence/RELEASE-0.5.4-20261208.json)
+
+Coverage includes JPG/PDF files from different folders with no enrolled roots, file-chooser proxy buttons, Unicode and empty files, owner setting reloads without reconnecting, typed local upload errors, policy/file/document changes before input, exact-file scope restoration, preserved uncertain outcomes, and active/queued SDK cancellation. The loopback test server independently checks byte counts and SHA-256 values. The upstream validator test confirms that the chosen file is accessible during its grant, its sibling and parent remain excluded, and its grant is removed afterward.
+
+Source validation establishes this implementation's tested behavior. An existing installation still needs activation, an owner setting, and separate live acceptance. It does not establish successful reimbursement submission or acceptance by an arbitrary website. See [upload settings](docs/UPLOAD-SETTINGS.md).
+
 ## Source validation 0.5.2 — December 2, 2026
 
 The final frozen Windows run passed **884 Python tests with zero skips**, including disposable Chrome, real MCP/pipe workers, and controlled subprocess exit cases. The runtime source hash matched before and after the run. **43 native-wrapper fixtures passed** without desktop input. Both runners made zero model API calls and did not use the user's signed-in profile.

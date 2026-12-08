@@ -1,0 +1,39 @@
+{
+  "product": "XyFlow Browser",
+  "version": "0.5.4",
+  "status": "source_release_verified",
+  "production_source_sha256": "67a71cdec8f658865021c5b63081797ab8356603571f78b07c11f1c74081dcf9",
+  "validated_at_utc": "2026-12-08T16:45:51.412095+00:00",
+  "tools": 29,
+  "validation_scope": "public_source_release",
+  "python_tests": {
+    "run": 944,
+    "passed": 944,
+    "skipped": 0
+  },
+  "additional_validator_regression": {
+    "run": 1,
+    "passed": 1,
+    "skipped": 0
+  },
+  "native_fixture_tests": {
+    "run": 43,
+    "passed": 43,
+    "skipped": 0
+  },
+  "user_profile_used": false,
+  "model_api_calls": 0,
+  "source_unchanged_during_validation": true,
+  "evidence": [
+    "evidence/public-0.5.4-python-validation.json",
+    "evidence/public-0.5.4-native-validation.json",
+    "evidence/public-0.5.4-validator-validation.json"
+  ],
+  "limitations": [
+    "Source results are distinct from installed live acceptance.",
+    "Only explicitly selected regular local files are supported; network and special device paths are excluded.",
+    "Website format, size and authentication requirements still apply.",
+    "Initial activation replaces helpers and can require Chrome consent; future upload-setting changes hot-reload.",
+    "Unknown input receipts remain preserved; a successful attachment input does not establish form submission."
+  ]
+}

@@ -206,3 +206,11 @@ This review makes the acceptance criterion more precise: preserve genuine pendin
 **Change.** Version 0.5.2 keeps status read-only, prefers approved connections, lets independent tabs share them with target-specific fences, and returns busy instead of starting another consent attempt. A separate explicit cancellation operation binds the exact worker, helper and attempt, retains a durable ticket, and requires helper exit and final reader drain. Bounded diagnostic tokens distinguish refusal origins without logging private page content.
 
 **Verification boundary.** Controlled multi-client, disposable Chrome, subprocess and restart tests cover these contracts. A prior live 0.5.1 new-tab test is recorded separately; it does not establish installed 0.5.2 behavior or successful account login. See [connection reuse and cancellation](CONNECTION-REUSE.md).
+
+## December 8, 2026 — Let the owner choose how files are uploaded
+
+An ordinary receipt attachment exposed a missing configuration workflow. Browser access was working, but this installation had no upload folders configured. The upload path rejected both JPG and PDF files before file input. A generic access-denied result obscured that local cause, and the installation had no owner panel for changing the existing upload scope.
+
+The owner wanted agents to use files from different project folders without enrolling each folder. Version 0.5.4 adds a separate upload setting: explicitly selected local files, existing enrolled folders, or disabled uploads. The selected-file path grants the normal upstream handler the exact canonical file for that request and restores its original scope after completion. It retains page identity, request receipts, and the upstream handler; the owner setting is independent of connection enrollment.
+
+Review also caught an interaction with SDK cancellation: a canceled request can intentionally produce no reply. A queue waiting only for that reply would never advance. The implementation now removes canceled queued work and waits for actual in-flight execution to settle. Regression coverage includes real SDK cancellations, file-chooser buttons, Unicode filenames, cross-folder JPG/PDF uploads, setting changes, and independently verified received bytes. Source and installed acceptance are reported separately in [validation](../VALIDATION.md).

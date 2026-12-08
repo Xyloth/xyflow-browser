@@ -30,6 +30,7 @@ _CAPABILITY_IDS = (
     "connection_aware_recovery_plans", "opaque_owner_liveness",
     "approved_connection_preference", "attempt_bound_connection_cancellation", "bounded_denial_provenance",
     "operation_scoped_access_results",
+    "owner_selected_file_uploads", "upload_owner_settings",
 )
 
 
@@ -94,6 +95,7 @@ def release_status(root, startup_identity, running_version, build=None):
         'catalog_path': str(root/'TOOL-CATALOG.md'),
         'validation_path': str(root/'VALIDATION.md'),
         'improvements_path': str(root/'IMPROVEMENTS.md'),
+        'upload_settings_path': str(root/'docs'/'UPLOAD-SETTINGS.md'),
         'recovery_design_path': str(root/'RECOVERY-DESIGN.md'),
         'release_pointer_path': str(root/'CURRENT-RELEASE.json'),
         'catalog_refresh': {
