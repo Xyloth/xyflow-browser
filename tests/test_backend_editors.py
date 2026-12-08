@@ -101,7 +101,7 @@ class OwnedEditorTests(unittest.TestCase):
         raw=self.backend._browser_request('workstation/document_identity',{'pageId':page})
         with self.assertRaises(BrowserError) as error:
             self.policy_from_real_identity(raw)._document_identity(page)
-        self.assertEqual(error.exception.code,'access_denied')
+        self.assertEqual(error.exception.code,'frame_identity_unverified')
 
     def test_actual_child_document_replacement_changes_identity_and_rejects_stale_key(self):
         page=self.page('/write');before=self.backend.observe(page)

@@ -1,5 +1,7 @@
 # Recovery of an ended approval attempt
 
+The behavior below records the 0.5.1 repair. From 0.5.3 onward, cached operation failures and consent attempts from an earlier broker generation are recorded as history. The approval flag reflects actual connection work. Chrome decides consent for each new attempt.
+
 ## What live testing exposed
 
 During December 2 live acceptance testing, a user-authorized Chrome restart completed successfully but XyFlow still rejected page inventory with `POOL_APPROVAL_PENDING`. A fresh, non-starting check of the original connection worker showed a different state: its connection attempt had failed during the browser shutdown, all pending work had settled, and no approval attempt remained active. The shared coordinator still retained the earlier pending marker.

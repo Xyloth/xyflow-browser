@@ -1,5 +1,7 @@
 # XyFlow Browser
 
+XyFlow reports access errors for the affected operation. Unrelated work can continue through an approved connection. Historical operation errors do not prevent a fresh Chrome connection.
+
 **Keep AI browser tasks moving through connection failures, timeouts, and broken page observations.**
 
 XyFlow grew out of a recurring problem: an AI could access the browser, encounter a popup or URL-verification error, and return without finishing the task. The user became the recovery system, repeatedly saying "try again" or manually repairing the Chrome connection. XyFlow provides coordinated browser workers, fresh page observations, and structured recovery so agents have a supported path to continue ordinary work.

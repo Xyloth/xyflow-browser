@@ -280,18 +280,20 @@ class PoolCancelTests(unittest.TestCase):
                 self.pool._db.execute("UPDATE requests SET reconciliation='fixture_reviewed' WHERE request_id=?", (request,))
         self.assertEqual(lane.backend.connect_calls, 0)
 
-    def test_late_protected_backend_exception_is_durable(self):
+    def test_unattributed_cancel_error_stays_on_its_original_ticket(self):
         lane = self.pending()
         def denied(_proof):
             raise BrowserError("access_denied", "private text", ambiguous=True)
         lane.backend.cancel_hook = denied
         result = self.cancel(lane)
         self.code(result, "ACCESS_DENIED")
-        self.assertEqual(lane.stop_code, "ACCESS_DENIED")
+        self.assertEqual(lane.stop_code, "CONSENT_REQUIRED")
         self.assertNotIn("private text", json.dumps(result))
         self.restart()
-        self.assertEqual(self.pool._lanes[lane.id].stop_code, "ACCESS_DENIED")
-        self.code(self.call("cancel_connection", self.arguments(lane)), "ACCESS_DENIED")
+        self.assertIsNone(self.pool._lanes[lane.id].stop_code)
+        receipt = self.call("receipt", {"request_id": "cancel-one"})
+        self.assertEqual(receipt["state"], "unknown")
+        self.assertEqual(receipt["result"]["error"]["code"], "ACCESS_DENIED")
         self.assertEqual(len(lane.backend.cancel_calls), 1)
 
     def test_late_protected_cancellation_metadata_is_not_erased_by_exit_proof(self):

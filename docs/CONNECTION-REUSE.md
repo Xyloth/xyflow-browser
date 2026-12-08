@@ -6,7 +6,7 @@ In multi-client use, a fresh client's status check could allocate an idle worker
 
 Version 0.5.2 changes the allocation policy: status remains inspection only; ordinary new clients prefer an existing approved connection. A live lease on one tab does not prevent another client from reading inventory or using a different tab on that connection. If the approved connection has an active handler, the result is `WORKER_BUSY`, not an automatic extra connection attempt. Explicit independent workspace allocation remains available.
 
-An unused legacy status assignment, or an ordinary transport-failed assignment with fresh settled evidence, can move to a healthy connection during inventory/workspace selection. Original requests, uncertain receipts, actor history, and target fences remain attached to their original identities. A pending approval or protected access stop cannot be evaded by changing worker or actor.
+An unused legacy status assignment, or an ordinary transport-failed assignment with fresh settled evidence, can move to a healthy connection during inventory/workspace selection. Original requests, uncertain receipts, actor history, and target fences remain attached to their original identities. The shared connection scheduler uses live Chrome approval and explicit connector refusal. A page-operation error stays with that operation. Changing actors does not alter Chrome's or the destination's decision.
 
 ## Cancel one pending requester
 

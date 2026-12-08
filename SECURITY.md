@@ -1,5 +1,7 @@
 # Security and operating boundaries
 
+XyFlow carries out authorized browser work. The calling assistant applies its instructions when choosing the action. Report a refusal from Chrome, the destination, or the host for the action that returned it. Continue unrelated authorized work. An unexplained error or an old incident is evidence to inspect. It does not become new permission policy or block a new session. Use Chrome's normal Allow flow when Chrome requests it. Preserve the original result of any input whose outcome is still unknown.
+
 XyFlow is a local controller for authorized ordinary browser workflows. Its coordination checks help prevent stale or conflicting actions; they do not grant permission to access a website or override a browser, operating system, or host-runtime decision.
 
 ## Design boundaries

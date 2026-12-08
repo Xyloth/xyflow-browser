@@ -12,7 +12,7 @@ For 0.5.0 and newer, inspect `browser_pool_status` when work is shared. Reuse th
 
 Older conversations can have older schemas. Refresh through a supported route or use a fresh client while preserving actor ownership and receipts. Do not restart Chrome, the AI client, Windows, or a shared broker merely to refresh a catalog.
 
-In 0.5.1 and newer, use pool status to refresh bounded non-starting diagnostics for a blocked connection. Distinguish a fresh genuinely pending approval from a cached marker left by an ended attempt. Follow the current recovery plan and retain failure/attempt provenance. A proven transport-failed attempt can release its obsolete pending marker; that is not approval for the next connection. Never clear markers manually, treat unknown failure as permission, or start repeated Chrome restarts.
+Use pool status for connection diagnosis. Keep one live Chrome approval request while Chrome processes it. Treat old markers and unexplained page errors as diagnostic history. Honor explicit refusals for the affected action and continue independent authorized work.
 
 In a verified 0.5.2 installation, ordinary new clients prefer an already-approved connection. Separate-target leases and old uncertain receipts do not prevent unrelated tab use; their original targets remain fenced. If the approved helper is busy, recheck rather than creating redundant connection attempts. Only explicit user-directed cancellation may call `browser_cancel_connection` using the exact fresh worker/epoch/helper/attempt identities. Its ticket proves helper exit and reader drain, not prompt disappearance or consent; no replacement starts automatically. Do not substitute a new actor or worker for a protected or pending source stop.
 

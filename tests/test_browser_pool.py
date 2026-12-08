@@ -91,7 +91,12 @@ class PoolBackend(FakeBackend):
 
     def _connect(self):
         if self.gate_error:
-            self.connection, self.gate = "awaiting_authorization", "pending"
+            if self.gate_error == "policy_denied":
+                self.connection, self.gate = "access_denied", "denied"
+                self.failure_evidence = {"subtype": "explicit_denial", "phase": "connection_attempt",
+                                         "event_id": str(uuid.uuid4())}
+            else:
+                self.connection, self.gate = "awaiting_authorization", "pending"
             raise BrowserError(self.gate_error, "fixture gate")
         self.connection, self.gate = "connected", "connected"
 
@@ -381,9 +386,9 @@ class BrowserPoolTests(unittest.TestCase):
         self.assertFalse(self.call("list_pages", actor="actor-b")["ok"])
         result = self.call("list_pages", actor="actor-b")
         self.assertFalse(result["ok"], result)
-        self.assertEqual(result["error"]["code"], "POOL_APPROVAL_PENDING")
+        self.assertEqual(result["error"]["code"], "ACCESS_DENIED")
         self.assertEqual(self.call("status", actor="actor-b")["worker_id"], protected.id)
-        self.assertEqual(protected.stop_code, "POLICY_DENIED")
+        self.assertEqual(protected.stop_code, "ACCESS_DENIED")
 
     def test_actor_with_pending_consent_is_not_reassigned_to_other_connected_worker(self):
         first, second = self.lane("actor-a"), self.lane("actor-b")
@@ -584,7 +589,7 @@ class BrowserPoolTests(unittest.TestCase):
         source.connection = copy.deepcopy(original)
         source.stop_code = "ACCESS_DENIED"
         rejected = self.workspace("actor-a", "canceled-protected-source", replace_unhealthy=True)
-        self.assertEqual(rejected["error"]["code"], "POOL_APPROVAL_PENDING")
+        self.assertEqual(rejected["error"]["code"], "ACCESS_DENIED")
         self.assertEqual(source.stop_code, "ACCESS_DENIED")
         self.assertEqual(len(self.browser.backends), count)
         self.assertEqual(self.call("pool_status")["worker_id"], source.id)
@@ -722,12 +727,16 @@ class BrowserPoolTests(unittest.TestCase):
         self.assertEqual(len(self.browser.backends), count)
         self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
 
-    def test_policy_denial_cannot_be_erased_by_connected_status(self):
+    def test_operation_denial_is_returned_and_other_work_continues(self):
         lane = self.lane()
+        self.assertTrue(self.call("list_pages")["ok"])
         lane.backend.read_failures.append(BrowserError("policy_denied", "fixture"))
-        self.assertFalse(self.call("list_pages")["ok"])
-        self.call("status")
-        self.assertEqual(self.workspace("actor-b", "blocked-new")["error"]["code"], "POOL_APPROVAL_PENDING")
+        denied = self.call("observe", {"page_id": 1})
+        self.assertEqual(denied["error"]["code"], "POLICY_DENIED")
+        self.assertFalse(denied["dispatched"])
+        self.assertFalse(self.call("pool_status")["blocking_workers"])
+        self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
+        self.assertEqual(self.pool._db.execute("SELECT COUNT(*) FROM gates").fetchone()[0], 0)
 
     def test_pending_connect_start_is_serialized_broker_wide(self):
         a, b = self.lane("actor-a"), self.lane("actor-b")
@@ -736,7 +745,7 @@ class BrowserPoolTests(unittest.TestCase):
         thread.start()
         self.assertTrue(a.backend.entered.wait(2))
         result = self.call("list_pages", actor="actor-b")
-        self.assertEqual(result["error"]["code"], "POOL_APPROVAL_PENDING")
+        self.assertEqual(result["error"]["code"], "CONNECTION_STARTING")
         self.assertEqual(b.backend.connection, "idle")
         a.backend.unblock.set()
         thread.join(2)
@@ -973,14 +982,15 @@ class BrowserPoolTests(unittest.TestCase):
         self.assertIn(first["window_id"], self.browser.windows)
         self.assertNotIn(second["window_id"], self.browser.windows)
 
-    def test_stop_gate_is_not_reset_by_broker_restart(self):
+    def test_explicit_chrome_connection_refusal_survives_broker_restart(self):
         lane = self.lane()
-        lane.backend.read_failures.append(BrowserError("policy_denied", "fixture"))
-        self.call("list_pages")
+        lane.backend.gate_error = "policy_denied"
+        self.assertEqual(self.call("list_pages")["error"]["code"], "POLICY_DENIED")
         self.pool.close()
         self.pool = self.create_pool()
-        result = self.workspace("actor-b", "must-not-bypass")
-        self.assertEqual(result["error"]["code"], "POOL_APPROVAL_PENDING")
+        result = self.workspace("actor-b", "same-denied-connection")
+        self.assertEqual(result["error"]["code"], "ACCESS_DENIED")
+        self.assertFalse(self.call("pool_status")["approval_pending"])
 
     def test_new_actor_can_use_existing_healthy_lane_while_other_consent_waits(self):
         a, b = self.lane("actor-a"), self.lane("actor-b")
@@ -1117,48 +1127,53 @@ class BrowserPoolTests(unittest.TestCase):
         lane.backend.gate_deferred = False
         self.assertFalse(self.call("pool_status", actor="foreign")["approval_pending"])
 
-    def test_auth_and_late_denial_override_consent_and_remain_sticky(self):
+    def test_connection_authentication_and_late_page_refusal_stay_distinct(self):
         lane = self.pending_lane()
         lane.backend.terminal_transport_failure()
         lane.backend.failure_evidence["subtype"] = "authentication_required"
         status = self.call("pool_status", actor="foreign")
         self.assertEqual(status["blocking_workers"][0]["code"], "AUTH_REQUIRED")
+        self.assertFalse(status["approval_pending"])
         lane.backend.failure_evidence = None
         lane.backend.attempt_override = None
         lane.backend.connection = lane.backend.gate = "connected"
         lane.backend.health["last_late_code"] = "policy_denied"
         status = self.call("pool_status", actor="foreign")
-        self.assertEqual(status["blocking_workers"][0]["code"], "POLICY_DENIED")
-        lane.backend.health["last_late_code"] = None
-        self.pool._refresh_connection(lane, {"error": {"code": "CONSENT_REQUIRED"}})
-        self.assertEqual(lane.stop_code, "POLICY_DENIED")
+        self.assertEqual(status["blocking_workers"][0]["code"], "AUTH_REQUIRED")
 
-    def test_global_denial_has_priority_over_an_earlier_pending_worker(self):
-        a, b = self.lane(), self.lane("actor-b")
-        self.call("list_pages", actor="actor-b")
+    def test_page_denial_does_not_change_another_workers_live_consent(self):
+        a, b = self.lane("actor-a"), self.lane("actor-b")
+        self.assertTrue(self.call("list_pages", actor="actor-b")["ok"])
         a.backend.gate_error = "consent_required"
-        self.call("list_pages")
+        self.assertEqual(self.call("list_pages")["error"]["code"], "CONSENT_REQUIRED")
         b.backend.read_failures.append(BrowserError("policy_denied", "fixture"))
-        self.call("list_pages", actor="actor-b")
+        self.assertEqual(self.call("observe", {"page_id": 1}, actor="actor-b")["error"]["code"], "POLICY_DENIED")
         status = self.call("pool_status", actor="foreign")
-        self.assertEqual(status["blocking_workers"][0]["worker_id"], b.id)
-        self.assertEqual(status["blocking_workers"][0]["code"], "POLICY_DENIED")
-        self.assertEqual(self.pool._gate(), b.id)
+        self.assertTrue(status["approval_pending"])
+        self.assertEqual([(r["worker_id"], r["code"]) for r in status["blocking_workers"]],
+                         [(a.id, "CONSENT_REQUIRED")])
 
-    def test_consent_attempt_provenance_survives_restart_without_idle_success_inference(self):
+    def test_restart_archives_pending_consent_and_unauthenticated_operation_stop(self):
         lane = self.pending_lane()
+        other = self.pool._construct("lane-0123456789abcdef", Path(self.temp.name)/"pool-workers"/"lane-0123456789abcdef")
+        self.pool._lanes[other.id] = other
+        self.pool._db.execute("INSERT INTO lanes VALUES (?, ?)", (other.id, self.clock.value))
+        self.pool._db.execute("INSERT INTO gates VALUES (?, ?, ?)",
+                              (other.id, "ACCESS_DENIED", '{"source":"operation_result"}'))
         original = dict(lane.gate_provenance)
-        self.assertIn("helper_instance", original)
-        self.assertIn("attempt_id", original)
         self.pool.close()
         self.pool = self.create_pool()
         status = self.call("pool_status", actor="foreign")
-        restored = self.pool._lanes[lane.id]
-        self.assertTrue(status["approval_pending"])
-        self.assertEqual(restored.gate_provenance, original)
-        restored.backend.connection = restored.backend.gate = "connected"
-        self.assertTrue(self.call("pool_status", actor="foreign")["approval_pending"])
-        self.assertEqual(restored.gate_refresh_reason, "attempt_identity_mismatch")
+        self.assertFalse(status["approval_pending"])
+        self.assertEqual(status["blocking_workers"], [])
+        self.assertEqual(self.pool._db.execute("SELECT count(*) FROM gates").fetchone()[0], 0)
+        record_rows = self.pool._db.execute(
+            "SELECT code,evidence_json FROM gate_events WHERE kind='historical_gate_archived'").fetchall()
+        records = {r["code"]: json.loads(r["evidence_json"]) for r in record_rows}
+        self.assertEqual(records["CONSENT_REQUIRED"]["previous"], original)
+        self.assertEqual(records["ACCESS_DENIED"]["previous"], {"source": "operation_result"})
+        self.assertTrue(all(not row["authorization_granted"] for row in records.values()))
+        self.assertTrue(self.call("list_pages", actor="foreign")["ok"])
 
     def test_foreign_diagnostic_skips_busy_worker_and_holds_no_global_mutex(self):
         a, b = self.lane(), self.lane("actor-b")
@@ -1247,7 +1262,7 @@ class BrowserPoolTests(unittest.TestCase):
         self.assertTrue(Path(staged["path"]).is_file())
         self.assertTrue(all(backend.calls == [] for backend in self.browser.backends))
 
-    def test_actual_pool_startup_rejects_changed_binding_and_retains_legacy_stop(self):
+    def test_actual_pool_startup_rejects_changed_binding_and_archives_stale_marker(self):
         before, staged = self.stage_legacy_pool_migration()
         connection = sqlite3.connect(Path(self.temp.name) / "pool.sqlite")
         try:
@@ -1259,8 +1274,10 @@ class BrowserPoolTests(unittest.TestCase):
         result = self.call("pool_status", actor="fresh-operator")
         self.assertEqual(result["legacy_gate_migration"]["applied"], 0)
         self.assertEqual(result["legacy_gate_migration"]["rejected_count"], 1)
-        self.assertTrue(result["approval_pending"])
-        self.assertEqual(result["blocking_workers"][0]["provenance"], "legacy_unattributed")
+        self.assertFalse(result["approval_pending"])
+        self.assertFalse(result["blocking_workers"])
+        self.assertEqual(self.pool._db.execute("SELECT code FROM gate_events WHERE kind='historical_gate_archived'").fetchone()[0],
+                         "CONSENT_REQUIRED")
         after = [tuple(row) for row in self.pool._lanes["primary"].controller._db.execute("SELECT * FROM actions ORDER BY request_id")]
         self.assertEqual(after, before)
 

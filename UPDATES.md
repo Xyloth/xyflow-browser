@@ -1,5 +1,9 @@
 # XyFlow Browser — capabilities and operating notes
 
+## 0.5.3 connection behavior
+
+XyFlow carries out authorized browser work. The calling assistant applies its instructions when choosing the action. Report a refusal from Chrome, the destination, or the host for the action that returned it. Continue unrelated authorized work. An unexplained error or an old incident is evidence to inspect. It does not become new permission policy or block a new session. Use Chrome's normal Allow flow when Chrome requests it. Preserve the original result of any input whose outcome is still unknown. The broker distinguishes a connection starting, a live Allow request, and an explicit Chrome connection refusal. On startup it removes obsolete consent markers and unattributed historical operation stops from the active gate table in the same transaction that preserves their history.
+
 Public distribution: **0.5.2**, 29 MCP tools. Created by James Dye. The public setup uses its own pipe/client registration so it does not silently replace an existing private controller; see [installation](docs/INSTALL.md).
 
 Start with the [tool catalog](TOOL-CATALOG.md), [validation record](VALIDATION.md), [changelog](CHANGELOG.md), and [development story](docs/DEVELOPMENT-STORY.md).

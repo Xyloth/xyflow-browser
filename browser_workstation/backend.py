@@ -1290,7 +1290,7 @@ class GoogleBackend:
                 try:
                     frame_origin = origin(frame.get("security_origin"))
                 except (BrowserError, AttributeError):
-                    raise _provenance_error("access_denied", "A frame has an unverified origin; live interaction is unavailable on this page.",
+                    raise _provenance_error("frame_identity_unverified", "The frame origin could not be verified.",
                                             phase="document_identity", reason="frame_origin_unverified") from None
                 if self.web_scope != "all_http_https" and frame_origin not in self.allowed_origins:
                     raise _provenance_error("access_denied", "A frame origin is outside the reviewed enrollment scope.",

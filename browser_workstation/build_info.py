@@ -29,6 +29,7 @@ _CAPABILITY_IDS = (
     "observation_first_connection_repair", "independent_worker_pool", "managed_workspace_affinity",
     "connection_aware_recovery_plans", "opaque_owner_liveness",
     "approved_connection_preference", "attempt_bound_connection_cancellation", "bounded_denial_provenance",
+    "operation_scoped_access_results",
 )
 
 

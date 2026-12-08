@@ -77,7 +77,7 @@ def create_server(client=None) -> FastMCP:
                       "Authorized saved-login use requires an observed supported control and verified destination/account. "
                       "These page tools do not expose Chrome's saved-password menu or Windows authentication controls. "
                       "Do not reveal/export saved secrets or misreport an unavailable control as missing user permission. "
-                      "These tools do not override browser, OS or agent access denials. "
+                      "Apply your governing instructions when choosing the action. Page refusals apply to the operation that returned them. Historical failures do not block independent work. "
                       "For every hiccup, limitation, recovered workaround or improvement idea, use the local feedback tools; "
                       "broker failures are logged automatically. Report observed facts separately from hypotheses. "
                       "Never attach passwords, tokens, URLs, page content or raw tool dumps. Log promptly, then continue the authorized task. "

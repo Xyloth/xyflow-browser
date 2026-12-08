@@ -1,4 +1,6 @@
-# XyFlow Browser — 29-tool 0.5.2 catalog
+# XyFlow Browser — 29-tool 0.5.3 catalog
+
+POOL_APPROVAL_PENDING means a current attempt is waiting for Chrome Allow. CONNECTION_STARTING reports a connection in progress. An explicit connection refusal reports the connection's own error. A page refusal is returned for that operation. Historical gate events remain inspectable without blocking allocation.
 
 Product name: **XyFlow Browser**. Author: **James Dye**. The public installer registers `xyflow-browser-public` by default to avoid replacing an existing private `xyflow-browser` registration. Tool namespace prefixes depend on the host/client registration; the tool names below remain stable.
 
