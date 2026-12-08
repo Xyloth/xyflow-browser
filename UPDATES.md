@@ -1,6 +1,16 @@
 # XyFlow Browser — capabilities and operating notes
 
-Public distribution: **0.5.2**, 29 MCP tools. Created by James Dye. The public setup uses its own pipe/client registration so it does not silently replace an existing private controller; see [installation](docs/INSTALL.md).
+## 0.5.4 — Owner-selected uploads
+
+The owner can choose **Files explicitly selected for upload (any local folder)** in the controller's new Upload settings panel or local CLI. This removes repeated folder enrollment for chosen local files. Existing folder-based scope and disabled uploads remain optional modes; an installation without a separate setting keeps its previous behavior.
+
+The selected-file path uses the normal upstream upload handler with an exact-file scope, fresh file and page identity checks, and the existing lease/request receipt. Settings are independent of connection enrollment and are read again for uploads after the 0.5.4 controller/helper are active. Source changes alone do not upgrade an already-running controller. See the [upload settings guide](docs/UPLOAD-SETTINGS.md) for the GUI, commands, supported files, and error meanings.
+
+## 0.5.3 connection behavior
+
+XyFlow carries out authorized browser work. The calling assistant applies its instructions when choosing the action. Report a refusal from Chrome, the destination, or the host for the action that returned it. Continue unrelated authorized work. An unexplained error or an old incident is evidence to inspect. It does not become new permission policy or block a new session. Use Chrome's normal Allow flow when Chrome requests it. Preserve the original result of any input whose outcome is still unknown. The broker distinguishes a connection starting, a live Allow request, and an explicit Chrome connection refusal. On startup it removes obsolete consent markers and unattributed historical operation stops from the active gate table in the same transaction that preserves their history.
+
+Current source release: **0.5.4**, 29 MCP tools. Created by James Dye. Publication and live installation are separate from this source description; inspect release and running-version evidence. The public setup uses its own pipe/client registration so it does not silently replace an existing private controller; see [installation](docs/INSTALL.md).
 
 Start with the [tool catalog](TOOL-CATALOG.md), [validation record](VALIDATION.md), [changelog](CHANGELOG.md), and [development story](docs/DEVELOPMENT-STORY.md).
 
@@ -21,6 +31,7 @@ Source edits can make a loaded broker differ from disk. Do not pretend edited so
 | Read manageable page content | `browser_observe` with snapshot-only, bounds, pagination, subtree, or text context |
 | Distinguish duplicate controls | Optional UID from the same actor's fresh observation, with exact role/name |
 | Inspect selected/checked state | State-aware snapshots where the browser exposes the state |
+| Upload a chosen local file | `browser_upload`; owner-selected-file mode needs no separate approval for each folder; see [upload settings](docs/UPLOAD-SETTINGS.md) |
 | Order or match items | Freshly focused control, supported key/chord actions, reobservation; or accessible-element drag |
 | Continue a longer task | Acquire/renew a 1–120 second tab lease; renewals do not refresh observations |
 | Intentionally close a tab | Declare expected closure and verify its stable target; verify business outcomes separately |

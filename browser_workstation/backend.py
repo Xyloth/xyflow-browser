@@ -22,6 +22,7 @@ from urllib.parse import urlsplit, urlunsplit
 import uuid
 
 from .errors import BrowserError
+from .upload_access import UploadPolicyError, policy_path, read_policy, validate_selected_file
 
 
 MAX_FRAME = 24 * 1024 * 1024
@@ -750,6 +751,7 @@ class GoogleBackend:
         self.mode = self.config.get("mode", "test")
         self._enrollment_digest = None
         self._enrollment_path = None
+        self._upload_policy_path = policy_path({**self.config, "state_dir": str(self.state_dir)})
         self.browser_channel = "stable"
         self.web_scope = "explicit_origins"
         if self.mode == "test":
@@ -867,7 +869,20 @@ class GoogleBackend:
                                     **({"cancellation": self._connection_cancellation} if self._connection_cancellation else {})},
                 "read_recovery": self._rpc.health() if self._rpc is not None and hasattr(self._rpc, "health") else
                     {"state": "not_started", "pending_read_count": 0, "automatic_reconnect_allowed": False},
-                "enrollment": enrollment}
+                "enrollment": enrollment,
+                "upload_access": self._upload_status()}
+
+    def _upload_status(self):
+        """Local owner setting only; status cannot grant scope or connect Chrome."""
+        try:
+            policy = read_policy(self._upload_policy_path)
+            return {"mode": policy["mode"], "owner_reviewed": policy["owner_reviewed"],
+                    "revision": policy["revision"], "configured_root_count": len(self.allowed_file_roots),
+                    "per_folder_approval_required": policy["mode"] == "enrolled_roots",
+                    "settings_valid": True}
+        except UploadPolicyError as error:
+            return {"mode": "unavailable", "settings_valid": False, "error_code": error.code,
+                    "configured_root_count": len(self.allowed_file_roots)}
 
     def _check_url(self, url):
         destination = origin(url)
@@ -931,6 +946,7 @@ class GoogleBackend:
         command = [str(node), str(adapter), *connection,
                    "--no-usage-statistics", "--no-performance-crux", "--page-id-routing",
                    "--experimental-structured-content", "--no-javascript-evaluation", "--no-file-navigations"]
+        command.append(f"--xyflow-upload-policy={self._upload_policy_path}")
         for file_root in [self.state_dir / "screenshots", *self.allowed_file_roots]:
             command.append(f"--filesystem-root={file_root}")
         # Browser-enforced allowlist protects redirects/subresources as well as
@@ -1111,7 +1127,36 @@ class GoogleBackend:
 
     def _tool(self, name, arguments, *, mutation=False):
         pre_input_failure = False
-        if name in {"guarded_press_key", "guarded_drag"}:
+        if name == "selected_upload":
+            wrapped = self._browser_request("workstation/selected_upload", arguments, mutation=mutation)
+            if (not isinstance(wrapped, dict) or type(wrapped.get("input_started")) is not bool or
+                    type(wrapped.get("scope_restored")) is not bool or not isinstance(wrapped.get("result"), dict)):
+                raise BrowserError("protocol_error", "The selected upload result is invalid.", ambiguous=mutation)
+            if not wrapped["scope_restored"]:
+                # A scope restoration failure ends use of this helper. Its
+                # input outcome stays uncertain; no retry is dispatched.
+                if self._rpc is not None:
+                    self._rpc.tainted = True
+                self._connection_state = "reconnect_required"
+                raise BrowserError("upload_scope_restore_failed", "The upload helper could not restore its temporary file grant; inspect the original receipt before recovery.",
+                                   ambiguous=wrapped["input_started"])
+            code = wrapped.get("error_code")
+            allowed = {"upload_settings_invalid", "upload_disabled", "upload_mode_changed", "upload_file_changed",
+                       "upload_file_unavailable", "upload_path_unsupported", "upload_scope_failed",
+                       "stale_snapshot", "session_changed", "operation_canceled", "identity_unavailable", "page_missing", "access_denied",
+                       "authentication_required", "consent_required", "dialog_open", "frame_identity_unverified"}
+            if code is not None:
+                if code not in allowed or wrapped["input_started"] or wrapped["result"].get("isError") is not True:
+                    raise BrowserError("protocol_error", "The selected upload failure evidence is invalid.", ambiguous=mutation)
+                if code == "session_changed":
+                    self.epoch = uuid.uuid4().hex
+                raise BrowserError(code, "The selected upload stopped before file input; refresh the file, owner setting or page indicated by this code.")
+            result = wrapped["result"]
+            if not wrapped["input_started"]:
+                if result.get("isError") is not True:
+                    raise BrowserError("protocol_error", "The selected upload returned no input or definite failure.", ambiguous=mutation)
+                pre_input_failure = True
+        elif name in {"guarded_press_key", "guarded_drag"}:
             wrapped = self._browser_request("workstation/" + name, arguments, mutation=mutation)
             if (not isinstance(wrapped, dict) or type(wrapped.get("guard_rejected")) is not bool or
                     type(wrapped.get("input_started")) is not bool or not isinstance(wrapped.get("result"), dict)):
@@ -1290,7 +1335,7 @@ class GoogleBackend:
                 try:
                     frame_origin = origin(frame.get("security_origin"))
                 except (BrowserError, AttributeError):
-                    raise _provenance_error("access_denied", "A frame has an unverified origin; live interaction is unavailable on this page.",
+                    raise _provenance_error("frame_identity_unverified", "The frame origin could not be verified.",
                                             phase="document_identity", reason="frame_origin_unverified") from None
                 if self.web_scope != "all_http_https" and frame_origin not in self.allowed_origins:
                     raise _provenance_error("access_denied", "A frame origin is outside the reviewed enrollment scope.",
@@ -1398,11 +1443,34 @@ class GoogleBackend:
                         raise BrowserError("invalid_request", "Field input must be a bounded string.")
                     params["value"] = value
                 if operation == "upload":
-                    path = Path(args.get("file_path", "")).resolve()
-                    if not path.is_file() or not any(path.is_relative_to(root) for root in self.allowed_file_roots):
-                        raise BrowserError("access_denied", "The upload file is outside the configured file roots or is unavailable.")
-                    params["filePaths"] = [str(path)]
-                name = "upload_file" if operation == "upload" else operation
+                    try:
+                        policy = read_policy(self._upload_policy_path)
+                        if policy["mode"] == "disabled":
+                            raise BrowserError("upload_disabled", "Uploads are disabled in the owner's upload setting.")
+                        path = validate_selected_file(args.get("file_path", ""))
+                    except UploadPolicyError as error:
+                        raise BrowserError(error.code.lower(), error.message) from None
+                    if policy["mode"] == "selected_local_files":
+                        identity = self._document_identity(page_id)
+                        if self.epoch != action_epoch:
+                            raise BrowserError("session_changed", "The browser changed before file input.")
+                        for field, actual in (("expected_target_id", identity["target_id"]),
+                                              ("expected_document_id", identity["document_id"])):
+                            if args.get(field) is not None and args[field] != actual:
+                                raise BrowserError("stale_snapshot", "The upload target changed; obtain a fresh observation.")
+                        params = {"pageId": page_id, "uid": uid, "filePath": str(path),
+                                  "policyRevision": policy["revision"], "expectedTargetId": identity["target_id"],
+                                  "expectedDocumentId": identity["document_id"]}
+                        name = "selected_upload"
+                    else:
+                        if not self.allowed_file_roots:
+                            raise BrowserError("upload_not_configured", "No upload folders are configured. The owner can select chosen-file uploads in Upload Settings without approving each folder.")
+                        if not any(path.is_relative_to(root) for root in self.allowed_file_roots):
+                            raise BrowserError("upload_outside_configured_roots", "The selected file is outside the owner's configured upload folders.")
+                        params["filePaths"] = [str(path)]
+                        name = "upload_file"
+                else:
+                    name = operation
             elif operation == "press_key":
                 params.update(key=validate_key(args.get("key")), expectedTargetId=expected_target,
                               expectedDocumentId=expected_document)

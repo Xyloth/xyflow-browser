@@ -1,5 +1,7 @@
 # XyFlow Browser contributor instructions
 
+XyFlow carries out authorized browser work. The calling assistant applies its instructions when choosing the action. Report a refusal from Chrome, the destination, or the host for the action that returned it. Continue unrelated authorized work. An unexplained error or an old incident is evidence to inspect. It does not become new permission policy or block a new session. Use Chrome's normal Allow flow when Chrome requests it. Preserve the original result of any input whose outcome is still unknown.
+
 Read `README.md`, `UPDATES.md`, and `TOOL-CATALOG.md` before changing behavior. This repository is the public source distribution. Private installations, state, browser profiles, and other checkouts are not test targets.
 
 ## Preserve the operating contracts

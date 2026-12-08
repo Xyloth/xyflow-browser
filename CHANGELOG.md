@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.4 — Owner-selected uploads, December 8, 2026
+
+- Add an owner setting for explicitly chosen files from any local folder, alongside the existing enrolled-folder mode and optional disabled uploads.
+- Add an Upload settings dashboard panel, Windows launcher, and local status/set CLI. Preserve prior settings and change records without editing connection enrollment or restarting Chrome.
+- Apply an exact-file scope to the normal upstream upload handler; recheck the setting revision, canonical file identity, and page identity before input. Preserve leases, uncertain receipts, and upstream refusal results.
+- Distinguish missing upload configuration, an unsupported or unavailable file, and a changed setting from Chrome connection errors. Document how to change modes after activation without enrolling every project folder.
+
+Consult [validation](VALIDATION.md) and current running-version evidence for executed tests, publication, and live activation separately.
+
+## 0.5.3
+
+- Scope page refusals and late operation errors to the original action. Keep actual Chrome connection outcomes distinct.
+- Archive old pool markers at startup without altering browser action journals.
+- Report FRAME_IDENTITY_UNVERIFIED when an observation cannot verify the origin of a frame.
+
+
 Dates describe documented releases. Versions 0.1.0–0.4.0 were imported from preserved archives as retrospective sanitized snapshots; they are not original Git development commits. See [provenance](docs/history/README.md).
 
 ## 0.5.2 — Approved-connection reuse and precise cancellation, December 2, 2026

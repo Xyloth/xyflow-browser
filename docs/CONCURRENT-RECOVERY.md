@@ -1,5 +1,7 @@
 # Concurrent-session recovery
 
+XyFlow carries out authorized browser work. The calling assistant applies its instructions when choosing the action. Honor a current explicit refusal for the operation, connection, or runtime the issuer refused. Continue unrelated authorized work. An unexplained error is evidence to diagnose. Historical page failures and obsolete approval records do not become live connection restrictions.
+
 ## The production case that motivated 0.5.0
 
 On December 2, 2026, an ordinary browsing task encountered a failed browser connection while two other sessions had unresolved actions. Opening another tab did not help because it used the same connection.

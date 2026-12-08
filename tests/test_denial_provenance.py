@@ -39,7 +39,7 @@ def fixture_backend():
 
 class DenialProvenanceTests(unittest.TestCase):
     def assert_provenance(self, error, phase, reason, *, ambiguous=False):
-        self.assertEqual(error.code, "access_denied")
+        self.assertEqual(error.code, "frame_identity_unverified" if reason == "frame_origin_unverified" else "access_denied")
         self.assertEqual(error.diagnostics, {"phase": phase, "reason": reason})
         self.assertEqual(error.ambiguous, ambiguous)
 
@@ -181,7 +181,7 @@ class DenialProvenanceTests(unittest.TestCase):
             try:
                 result = core.dispatch("observe", {"page_id": 1}, "provenance-fixture")
                 self.assertFalse(result["ok"], result)
-                self.assertEqual(result["error"]["code"], "ACCESS_DENIED")
+                self.assertEqual(result["error"]["code"], "FRAME_IDENTITY_UNVERIFIED")
                 self.assertEqual(result["error"]["diagnostics"], {"phase": "document_identity",
                                  "reason": "frame_origin_unverified"})
                 self.assertFalse(result["error"]["retryable"])

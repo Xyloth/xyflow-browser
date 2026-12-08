@@ -1,11 +1,13 @@
 # Security and operating boundaries
 
+XyFlow carries out authorized browser work. The calling assistant applies its instructions when choosing the action. Report a refusal from Chrome, the destination, or the host for the action that returned it. Continue unrelated authorized work. An unexplained error or an old incident is evidence to inspect. It does not become new permission policy or block a new session. Use Chrome's normal Allow flow when Chrome requests it. Preserve the original result of any input whose outcome is still unknown.
+
 XyFlow is a local controller for authorized ordinary browser workflows. Its coordination checks help prevent stale or conflicting actions; they do not grant permission to access a website or override a browser, operating system, or host-runtime decision.
 
 ## Design boundaries
 
 - The production control path uses a current-user Windows named pipe with remote-client rejection, not a public TCP listener.
-- Browser enrollment records an explicitly selected website scope. File uploads require separately enrolled local roots.
+- Browser enrollment records an explicitly selected website scope. Separate owner upload settings select chosen-local-file access, enrolled-folder restrictions, or disabled mode. Chosen-file access grants the pinned backend the exact canonical file for that upload; it does not enable unrestricted filesystem access or bypass destination checks.
 - Chrome may require its normal consent prompt when its connection is replaced.
 - The exposed browser tools do not offer generic page JavaScript execution, shell execution, cookie export, or password-vault operations.
 - The optional native wrapper receives its runtime from the host and preserves that runtime's access and policy stops.

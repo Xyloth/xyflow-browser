@@ -143,12 +143,7 @@ class PoolSupervisor:
                 self._synchronize(lane)
                 stop = self._db.execute("SELECT code,provenance_json FROM gates WHERE worker=?", (lane.id,)).fetchone()
                 if stop:
-                    lane.stop_code = stop["code"]
-                    try:
-                        provenance = json.loads(stop["provenance_json"]) if stop["provenance_json"] else None
-                    except (TypeError, ValueError):
-                        provenance = None
-                    lane.gate_provenance = provenance if isinstance(provenance, dict) else {"source": "legacy_unattributed"}
+                    self._restore_connection_gate(lane, stop)
                 restore_canceled(self, lane)
             paused = self._db.execute("SELECT value FROM settings WHERE key='paused'").fetchone()
             self._paused = paused["value"] == "true" if paused else any(lane.snapshot.get("paused") for lane in self._lanes.values())
@@ -170,6 +165,32 @@ class PoolSupervisor:
                 lane.controller.close()
             if hasattr(self, "_db"):
                 self._db.close()
+            raise
+
+    def _restore_connection_gate(self, lane, row):
+        try:
+            provenance = json.loads(row["provenance_json"] or "null")
+        except (TypeError, ValueError):
+            provenance = None
+        code = row["code"]
+        # Explicit refusal of the shared Chrome connection is different from
+        # an operation result or an approval marker from the previous broker.
+        if (code in _STOP and code != "CONSENT_REQUIRED" and isinstance(provenance, dict)
+                and provenance.get("scope") == "chrome_connection"):
+            lane.stop_code, lane.gate_provenance = code, provenance
+            return
+
+        evidence = {"previous": provenance, "reason": "historical_entry_not_live_connection_evidence",
+                    "authorization_granted": False, "actions_reconciled": False}
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            self._db.execute("INSERT INTO gate_events VALUES (?,?,?,?,?,?)",
+                             (uuid.uuid4().hex, lane.id, "historical_gate_archived", code,
+                              json.dumps(evidence, separators=(",", ":")), self.wall_clock()))
+            self._db.execute("DELETE FROM gates WHERE worker=? AND code=?", (lane.id, code))
+            self._db.execute("COMMIT")
+        except BaseException:
+            self._db.execute("ROLLBACK")
             raise
 
     def _construct(self, worker, state_dir):
@@ -220,9 +241,16 @@ class PoolSupervisor:
         blockers = self._blocking_workers()
         return blockers[0]["worker_id"] if blockers else None
 
-    def _gate_failure(self, message):
-        result = failure("POOL_APPROVAL_PENDING", message)
-        result["blocking_workers"] = self._blocking_workers()
+    def _gate_failure(self):
+        blockers = self._blocking_workers()
+        code = blockers[0]["code"] if blockers else "CONNECTION_STARTING"
+        if code == "CONNECTION_STARTING":
+            result = failure("CONNECTION_STARTING", "A Chrome connection is starting.")
+        elif code == "CONSENT_REQUIRED":
+            result = failure("POOL_APPROVAL_PENDING", "The current Chrome connection is waiting for Allow.")
+        else:
+            result = failure(code, "The Chrome connection itself reported a stop. See the connection status.")
+        result["blocking_workers"] = blockers
         result["next_step"] = "browser_pool_status_refreshes_existing_gate_evidence_without_starting_connections"
         return result
 
@@ -498,14 +526,14 @@ class PoolSupervisor:
                 self._db.execute("INSERT OR REPLACE INTO affinity VALUES (?,?,?)", (actor, lane.id, self.wall_clock()))
                 self._db.execute("INSERT OR IGNORE INTO history VALUES (?,?)", (actor, lane.id))
                 return lane, None
-            return None, self._gate_failure("A connection approval or access stop is already pending. Do not create another connection.")
+            return None, self._gate_failure()
         explicit_canceled = False
         if replace and old:
             stalled = old.busy and self.clock() - old.busy_since >= self.stalled_after
             if not (old.unhealthy or stalled):
                 return None, failure("WORKER_HEALTHY", "This worker has no observed connection failure or expired in-flight deadline.")
             if old.stop_code:
-                return None, self._gate_failure("An access stop cannot be bypassed by worker replacement.")
+                return None, self._gate_failure()
             if old.connection.get("browser_connection") == "canceled":
                 explicit_canceled = self._can_explicitly_leave_canceled(old)
                 if not explicit_canceled:
@@ -546,6 +574,7 @@ class PoolSupervisor:
     def _pool_status(self, actor):
         self._prune()
         row = self._db.execute("SELECT worker FROM affinity WHERE actor=?", (actor,)).fetchone()
+        blockers = self._blocking_workers()
         return {"ok": True, "worker_id": row["worker"] if row else "primary", "max_workers": self.max_workers,
                 "recovery_reserve": 1, "workers": [{"worker_id": lane.id, "busy": lane.busy,
                     "busy_seconds": round(max(0, self.clock() - lane.busy_since), 3) if lane.busy else 0,
@@ -555,8 +584,9 @@ class PoolSupervisor:
                     "connection_attempt": Controller._connection_attempt_fields(lane.connection.get("connection_gate", {}).get("attempt"))}
                     for lane in self._lanes.values()], "worker_count": len(self._lanes),
                 "managed_window_count": self._db.execute("SELECT COUNT(*) FROM windows WHERE state!='closed'").fetchone()[0],
-                "max_managed_windows": self.max_windows, "approval_pending": bool(self._gate()),
-                "blocking_workers": self._blocking_workers(),
+                "max_managed_windows": self.max_windows,
+                "approval_pending": any(item["code"] == "CONSENT_REQUIRED" for item in blockers),
+                "blocking_workers": blockers,
                 "gate_refresh": {"nonstarting": True, "maximum_workers_per_check": 2,
                                  "maximum_backend_wait_seconds": 4, "busy_workers_skipped": True},
                 "legacy_gate_migration": {"applied": self._legacy_gate_migration["applied"],
@@ -620,10 +650,12 @@ class PoolSupervisor:
         health = health if isinstance(health, dict) else {}
         failure_evidence = gate.get("failure", {})
         failure_evidence = failure_evidence if isinstance(failure_evidence, dict) else {}
-        candidates = [code] if code in _STOP else []
+        # A page refusal remains in its original operation receipt. Only
+        # the helper's connection lifecycle can restrict connection creation.
+        candidates = []
         subtype_code = {"explicit_denial": "ACCESS_DENIED", "authentication_required": "AUTH_REQUIRED",
                         "consent_required": "CONSENT_REQUIRED", "dialog_open": "DIALOG_OPEN"}.get(failure_evidence.get("subtype"))
-        if subtype_code:
+        if subtype_code and failure_evidence.get("phase") == "connection_attempt":
             candidates.append(subtype_code)
         cancellation = gate.get("cancellation", {})
         if isinstance(cancellation, dict):
@@ -635,16 +667,13 @@ class PoolSupervisor:
             candidates.append("ACCESS_DENIED")
         if gate.get("state") == "pending" or connection.get("browser_connection") == "awaiting_authorization":
             candidates.append("CONSENT_REQUIRED")
-        late_code = str(health.get("last_late_code", "")).upper()
-        if late_code in _STOP:
-            candidates.append(late_code)
         new_code = lane.stop_code
         provenance = dict(lane.gate_provenance)
         candidate = max(candidates, key=self._stop_priority) if candidates else None
         identity = self._attempt_identity(gate)
         if candidate and (new_code is None or self._stop_priority(candidate) > self._stop_priority(new_code)):
             new_code = candidate
-            provenance = {"source": "operation_result" if code == candidate else "observed_gate",
+            provenance = {"source": "observed_gate", "scope": "chrome_connection",
                           "observed_at": self.wall_clock(), "backend_epoch": str(getattr(lane.backend, "epoch", "")),
                           **(identity or {})}
             if isinstance(failure_evidence.get("event_id"), str):
@@ -801,9 +830,9 @@ class PoolSupervisor:
             if not busy_receipt and method not in _LOCAL and not self._connected(lane):
                 gate = self._gate()
                 if gate and gate != lane.id:
-                    return self._gate_failure("One connection approval or access stop is pending. No second connection will be started.")
+                    return self._gate_failure()
                 if gate == lane.id and method not in {"recovery_status", "recovery_plan"}:
-                    return self._gate_failure("Inspect this connection's existing approval or access stop before new browser work.")
+                    return self._gate_failure()
                 self._starting = lane.id
             if not busy_receipt:
                 lane.busy, lane.busy_since = True, self.clock()
@@ -997,7 +1026,7 @@ class PoolSupervisor:
         if lane.busy or lane.gate_refreshing or (self._connected(lane) and self._pending_backend_work(lane)):
             return failure("WORKER_BUSY", "This worker has an earlier call in progress.")
         if params.get("new_window") and self._gate():
-            return self._gate_failure("Resolve the existing connection gate before creating a managed window.")
+            return self._gate_failure()
         self._db.execute("INSERT INTO requests (request_id,actor,worker,operation,kind,state,fingerprint) VALUES (?,?,?,'workspace','workspace','prepared',?)",
                          (request_id, actor, lane.id, fingerprint))
         lane.busy, lane.busy_since = True, self.clock()

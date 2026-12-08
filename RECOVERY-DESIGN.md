@@ -1,5 +1,7 @@
 # XyFlow recovery and continuous improvement
 
+Current scope rule (0.5.3). The shared connection gate takes evidence from the Chrome connection lifecycle. Operation denials and late page results remain attached to the operation. An old record cannot supply a current block.
+
 The recovery design introduced in 0.4.0 targets an observed failure chain: a slow browser read
 was treated as a broken connection, replacement required Chrome consent, and the
 desktop runtime could not observe the consent surface. It also gives every client

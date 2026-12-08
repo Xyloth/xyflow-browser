@@ -49,7 +49,7 @@ When the displayed scope is correct, explicitly approve that same plan:
 .\.venv\Scripts\python.exe -m browser_workstation.enrollment --origin https://example.com --approve-displayed-scope
 ```
 
-Repeat `--origin` for each approved origin. `--all-web` is an explicit alternative for ordinary HTTP(S) pages across the profile; it grants broader scope. Uploads remain unavailable unless you separately add an existing absolute `--file-root` directory. Do not enroll your whole drive as an upload root.
+Repeat `--origin` for each approved origin. `--all-web` is an explicit alternative for ordinary HTTP(S) pages across the profile; it grants broader scope. For uploads, open `Upload-Settings.ps1` and choose **Files explicitly selected for upload (any local folder)**, or retain enrolled-folder mode and supply an existing absolute `--file-root` directory during enrollment. See [upload settings](UPLOAD-SETTINGS.md). You do not need to enroll a whole drive to select files across different project folders.
 
 Enrollment writes `state/enrollment/broker.json` and an authorization receipt. It refuses to overwrite an existing enrollment and does not connect Chrome or copy credentials. Each installed copy must have its own state. To change approved scope later, preserve the original configuration and receipts and review a migration; do not erase the journal to clear an uncertain action.
 

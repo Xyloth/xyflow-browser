@@ -23,7 +23,7 @@ RECOVERY_CODES = DENIALS | READ_RACES | PENDING_READ | CONNECTION_ERRORS | froze
     "LEASE_TARGET_CHANGED", "LEASE_BUSY", "LEASE_INVALID", "STALE_OBSERVATION", "PAUSED", "JOURNAL_UNAVAILABLE",
     "UNRESOLVED_ACTION", "POSTCONDITION_UNCONFIRMED", "UNKNOWN_EXECUTION_OUTCOME", "BROKER_RESTART",
     "POST_ACTION_OBSERVATION_UNAVAILABLE", "INVALID_ARGUMENT", "INVALID_URL", "UNKNOWN_METHOD", "UNSUPPORTED",
-    "AMBIGUOUS_TARGET", "NOT_FOUND", "BACKEND_ERROR", "INTERNAL_ERROR", "INTERACTION_TIMEOUT", "OPERATION_TIMEOUT", "PARTIAL_OBSERVATION",
+    "FRAME_IDENTITY_UNVERIFIED", "AMBIGUOUS_TARGET", "NOT_FOUND", "BACKEND_ERROR", "INTERNAL_ERROR", "INTERACTION_TIMEOUT", "OPERATION_TIMEOUT", "PARTIAL_OBSERVATION",
     "REQUEST_NOT_FOUND", "REQUEST_OWNER_MISMATCH", "REQUEST_CONFLICT", "REPLAY_NOT_ALLOWED", "RECOVERY_RETRY_EXHAUSTED",
     "READ_RETIREMENT_NOT_PERMITTED", "READ_RETIREMENT_CHANGED", "HELPER_RETIREMENT_UNCONFIRMED",
     "CONNECTION_REPAIR_NOT_NEEDED", "CONNECTION_REPAIR_CHANGED", "REPAIR_OUTCOME_UNKNOWN",
@@ -60,6 +60,8 @@ def classify(code: str) -> FailureClass:
         return FailureClass("observation_race", safe_read_retry=True)
     if code in {"OPERATION_TIMEOUT", "INTERACTION_TIMEOUT"}:
         return FailureClass("operation_deadline")
+    if code == "FRAME_IDENTITY_UNVERIFIED":
+        return FailureClass("unverified_frame_identity")
     if code == "PARTIAL_OBSERVATION":
         return FailureClass("observation_coverage")
     if code in {"PAGE_MISSING", "PAGE_NOT_FOUND", "TARGET_CLOSED"}:
@@ -345,7 +347,7 @@ def plan(incident, *, epoch, fences, budget, connection=None):
             else:
                 repair_plan = ("connection_review", action("inspect_connection_status", "browser_status"))
     if failure.category == "enforced_denial":
-        result.update(state="stopped_for_operation", next_action=action("respect_enforced_denial", reason="Do not retry this denied operation through another control path."))
+        result.update(state="stopped_for_operation", next_action=action("respect_enforced_denial", reason="Inspect which component and operation returned the denial. Honor an explicit refusal for that action and continue unrelated work."))
     elif failure.category == "authentication_or_enrollment":
         result.update(state="needs_user_action", requires_user_action=True, next_action=action("resolve_authentication_or_enrollment", reason="A sign-in or enrollment requirement is distinct from a transport failure. Honor current authorization, but use only observed supported sign-in controls; this plan neither operates browser-owned password menus nor clears an authentication stop."))
     elif code == "JOURNAL_UNAVAILABLE":
@@ -387,6 +389,8 @@ def plan(incident, *, epoch, fences, budget, connection=None):
     elif failure.category == "target_closed_or_missing":
         result.update(state="target_inventory_required", next_action=action("inspect_target_inventory", "browser_list_pages"),
                       follow_up="Do not reopen a closed target or repeat an earlier click. Reconcile an uncertain close using its original receipt.")
+    elif failure.category == "unverified_frame_identity":
+        result.update(state="frame_identity_unverified", next_action=action("inspect_frame_identity", reason="The frame origin could not be verified. Keep the affected document untouched until identity is established. Other pages remain available."))
     elif failure.category == "observation_coverage":
         result.update(state="partial_observation", next_action=action("inspect_missing_frame_with_supported_view", reason="Usable evidence is present but one or more document roots are missing. Inspect bounded coverage and use a supported screenshot or desktop view; do not blindly reload, relaunch or submit."),
                       follow_up="Frame-root coverage does not prove visibility or complete textbook/editor content. Preserve the user's current page and input.")

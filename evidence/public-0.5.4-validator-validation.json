@@ -1,0 +1,13 @@
+{
+  "kind": "additional_pinned_upstream_validator_regression",
+  "completed_at_utc": "2026-12-08T16:45:51.412095+00:00",
+  "tests_run": 1,
+  "passed": 1,
+  "failures": 0,
+  "errors": 0,
+  "skipped": 0,
+  "successful": true,
+  "production_source_sha256": "67a71cdec8f658865021c5b63081797ab8356603571f78b07c11f1c74081dcf9",
+  "user_profile_used": false,
+  "model_api_calls": 0
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "kind": "deterministic_native_runtime_fixtures",
+  "completed_at_utc": "2026-12-08T16:43:26.892769+00:00",
+  "node": "v24.15.0",
+  "counts": {
+    "tests": 43,
+    "pass": 43,
+    "fail": 0,
+    "cancelled": 0,
+    "skipped": 0,
+    "todo": 0
+  },
+  "successful": true,
+  "actual_desktop_input": false,
+  "model_api_calls": 0
+}

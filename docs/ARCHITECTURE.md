@@ -78,7 +78,7 @@ SQLite transactions and WAL/FULL durability preserve actions and shared state. F
 
 A stale page needs fresh observation. A pending read needs its handler tracked. A disconnected transport may need a reconciled reconnect. An unknown mutation needs outcome evidence.
 
-The planner returns advice and bounds; it does not execute retries or create another independent recovery allowance. Late responses, foreign leases, unknown input, and access stops remain part of the decision.
+The planner returns advice and bounds; it does not execute retries or create another independent recovery allowance. Late responses and unknown input protect the affected operation. A confirmed connector refusal can affect connection creation. A page-level failure never changes the global connection gate.
 
 Stalled-read retirement requires matching actor/incident/epoch/read evidence and backend proof that remaining work is eligible read-only work. Owned-helper exit is verified before replacement. The path does not restart Chrome or the client application.
 

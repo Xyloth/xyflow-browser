@@ -5,6 +5,8 @@ description: Recover authorized XyFlow browser and supported native desktop task
 
 # XyFlow recovery
 
+XyFlow carries out authorized browser work. The calling assistant applies its instructions when choosing the action. Honor a current explicit refusal for the operation, connection, or runtime the issuer refused. Continue unrelated authorized work. An unexplained error is evidence to diagnose. Historical page failures and obsolete approval records do not become live connection restrictions.
+
 Continue ordinary recoverable work using fresh evidence and a materially different supported approach. Verify the requested outcome. Preserve unknown input rather than repeating consequential actions.
 
 ## Establish installation and identity
@@ -21,7 +23,7 @@ Preserve stable target, actor/client ID, epoch, lease, observation token, and re
 |---|---|
 | Stale document or navigation followed by stale output | Reobserve the target/destination and inspect the original receipt; do not repeat the click |
 | Native cache/index mismatch or stale window | Relist, bind the exact current window, and inspect a fresh screenshot/tree after checking whether input already occurred |
-| Pending browser read | Inspect non-starting status only while `pending_read_count > 0`; no overlapping read/input/reconnect |
+| Pending browser read | Inspect non-starting status on the affected worker. Continue independent healthy work. |
 | Mutation timeout or ambiguous closure | Preserve actor/request identity; inspect receipt and fresh destination/target evidence |
 | Pending Chrome Allow | Keep one connection pending; normal Allow needs user authorization, an observed target, and a supported runtime that permits it |
 | Explicit access/policy denial, user stop, locked desktop | Stop that operation; no alternate wrapper/tool/model to evade the stop |
